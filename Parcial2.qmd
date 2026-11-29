@@ -1721,7 +1721,7 @@ El rango 7 indica que el valor observado quedó entre los valores más bajos de 
 #### ***Comparación final: Geary Monte Carlo***
 
 | Variable | Geary C | p-value | Interpretación |
-|------------------|------------------|------------------|------------------|
+|----|----|----|----|
 | Proporción NBI | 0,83393 | 0,007 | Autocorrelación positiva significativa |
 | Proporción desagüe deficitario | 0,33733 | 0,001 | Autocorrelación positiva muy marcada |
 
