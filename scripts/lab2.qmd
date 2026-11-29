@@ -251,7 +251,7 @@ Hay una diferencia entre:
 - **Arista dirigida:** conexión entre dos nodos en un sentido determinado.
 
 | Puente            | osm_id            | Segmentos físicos\* | Aristas dirigidas |
-|-------------------|-------------------|---------------------|-------------------|
+|------------------|------------------|-------------------|------------------|
 | Colón             | 168389605         | 1                   | 2                 |
 | Rocha             | 176522108         | 1                   | 2                 |
 | Merced            | 176522119         | 1                   | 2                 |
@@ -456,3 +456,196 @@ perganet_clean
 
 head(nodos_degree)
 ```
+
+```{r}
+perga_radioind <- perga_radioind |>
+  mutate(
+    cantidad_vulnerabilidades_AA =
+      (cluster_lisa_nbi_prop == "Alto-Alto") +
+      (cluster_lisa_desague == "Alto-Alto") +
+      (cluster_calidad_sig == "Alto-Alto")
+  )
+
+table(perga_radioind$cantidad_vulnerabilidades_AA)
+
+```
+
+```{r}
+perga_radioind |>
+  filter(cantidad_vulnerabilidades_AA == 2) |>
+  st_drop_geometry() |>
+  count(
+    cluster_lisa_nbi_prop,
+    cluster_lisa_desague,
+    cluster_calidad_sig
+  )
+```
+
+```{r}
+perga_radioind |>
+  filter(cantidad_vulnerabilidades_AA == 2) |>
+  st_drop_geometry() |>
+  count(cluster_lisa_pob)
+```
+
+```{r}
+summary(perga_radioind$prop_sin_secundario)
+sum(is.na(perga_radioind$prop_sin_secundario))
+```
+
+```{r}
+centralidad_cercania <- igraph::closeness(
+  perganet_clean,
+  mode = "out",
+  weights = E(perganet_clean)$longitud_arista,
+  normalized = TRUE
+)
+
+```
+
+```{r}
+igraph::degree(
+  perganet_clean,
+  v = c(3326, 4003),
+  mode = "all"
+)
+```
+
+```{r}
+igraph::degree(
+  perganet_clean,
+  v = c(3326, 4003),
+  mode = "in"
+)
+
+
+```
+
+```{r}
+igraph::degree(
+  perganet_clean,
+  v = c(3326, 4003),
+  mode = "out"
+)
+```
+
+```{r}
+nodos_centralidad <- perganet_clean |>
+  activate(nodes) |>
+  st_as_sf()
+nodos_centralidad$closeness <- centralidad_cercania
+summary(nodos_centralidad$closeness)
+
+
+```
+
+```{r}
+nodos_radio <- st_join(
+  nodos_centralidad,
+  perga_radioind,
+  join = st_within
+)
+nrow(nodos_radio)
+sum(is.na(nodos_radio$codigo_radio))
+```
+
+```{r}
+nodos_radio |>
+  filter(is.na(codigo_radio)) |>
+  summarise(
+    total_nodos = n(),
+    centralidad_na = sum(is.na(closeness))
+  )
+```
+
+```{r}
+class(nodos_centralidad)
+nrow(nodos_centralidad)
+st_geometry_type(nodos_centralidad) |> table()
+```
+
+```{r}
+nodos_sin_radio <- nodos_radio |>
+  filter(is.na(codigo_radio))
+
+sum(st_intersects(
+  nodos_sin_radio,
+  st_union(perga_radioind),
+  sparse = FALSE
+))
+```
+
+```{r}
+nodos_radio |>
+  filter(!is.na(codigo_radio)) |>
+  summarise(
+    nodos_asignados = n(),
+    radios = n_distinct(codigo_radio)
+  )
+```
+
+```{r}
+nodos_por_radio <- nodos_radio |>
+  filter(!is.na(codigo_radio)) |>
+  count(codigo_radio, name = "cantidad_nodos")
+
+perga_radioind |>
+  st_drop_geometry() |>
+  select(codigo_radio) |>
+  left_join(nodos_por_radio, by = "codigo_radio") |>
+  mutate(cantidad_nodos = tidyr::replace_na(cantidad_nodos, 0)) |>
+  summarise(
+    radios_totales = n(),
+    radios_con_nodos = sum(cantidad_nodos > 0),
+    radios_sin_nodos = sum(cantidad_nodos == 0)
+  )
+```
+
+```{r}
+centralidad_radio <- nodos_radio |>
+  filter(!is.na(codigo_radio)) |>
+  group_by(codigo_radio) |>
+  summarise(
+    centralidad_promedio = mean(closeness, na.rm = TRUE),
+    cantidad_nodos = n(),
+    .groups = "drop"
+  )
+```
+
+**Qué hace este bloque?**
+
+1.  Excluye los nodos que no pertenecen a ningún radio.
+
+2.  Agrupa los nodos según su código de radio censal.
+
+3.  Calcula la media de cercanía de los nodos de cada radio.
+
+4.  Registra cuántos nodos contribuyeron al promedio.
+
+Todavía no estamos uniendo el resultado a la base socioeconómica. Primero revisemos la distribución de `centralidad_promedio` y `cantidad_nodos`.
+
+```{r}
+summary(centralidad_radio$centralidad_promedio)
+summary(centralidad_radio$cantidad_nodos)
+```
+
+```{r}
+perga_radioind <- perga_radioind |>
+  left_join(
+    centralidad_radio |>
+      select(codigo_radio, centralidad_promedio),
+    by = "codigo_radio"
+  )
+```
+
+## **Construcción de la variable de accesibilidad vial**
+
+| N.º | Operación | Resultado |
+|----|----|----|
+| 1 | Calcular centralidad de cercanía (`closeness`) sobre la red vial dirigida. | Centralidad por nodo, considerando las distancias de las aristas. |
+| 2 | Extraer los nodos de la red como objeto espacial (`sf`). | 4392 nodos con geometría. |
+| 3 | Incorporar la centralidad calculada a los nodos. | Cada nodo tiene su valor de cercanía. |
+| 4 | Realizar una unión espacial entre nodos y radios censales (`st_join`). | Asignación territorial de los nodos. |
+| 5 | Excluir los nodos que quedaron fuera de la cobertura de los radios censales. | 4340 nodos asignados. |
+| 6 | Agrupar los nodos por radio censal y calcular la centralidad promedio. | 133 radios con centralidad calculada. |
+| 7 | Incorporar la centralidad promedio a la base socioeconómica. | Variable `centralidad_promedio` en `perga_radioind`. |
