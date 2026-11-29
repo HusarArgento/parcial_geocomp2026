@@ -1240,6 +1240,8 @@ mapa_lisa_desague
 
 ```
 
+El déficit de desagüe se presenta como una problemática estructural de infraestructura territorial.En este sentido, se observa una autocorrelación espacial global considerablemente mayor que en las otras variables, y una distribución de clusters Alto-Alto que abarca amplios sectores del partido. Esto sugiere que las carencias de saneamiento no constituyen únicamente situaciones asociadas a la pobreza, sino algo de mayor alcance.
+
 Ultima variable para la Autocorrelacion espacial: Poblacion total
 
 ```{r}
@@ -1392,18 +1394,77 @@ table(
 )
 
 # 9. Mapa
-mapa_lisa_nbi_prop <- ggplot(perga_radioind) +
-  geom_sf(aes(fill = cluster_lisa_nbi_prop), color = NA) +
+  mapa_lisa_nbi_prop <- ggplot(perga_radioind) +
+    geom_sf(aes(fill = cluster_lisa_nbi_prop), color = NA) +
+    scale_fill_manual(
+      values = colores_cluster,
+      name = "Cluster LISA\n(Proporción NBI)"
+    ) +
+    labs(
+      title = "Clusters LISA de proporción de Hogares con NBI (p < 0.05)"
+    ) +
+    theme_minimal()
+  
+  mapa_lisa_nbi_prop
+```
+
+```{r}
+lisa_calidad <- localmoran(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+
+perga_radioind$lisa_Ii_calidad <- lisa_calidad[, "Ii"]
+
+perga_radioind$lisa_p_calidad <- lisa_calidad[, "Pr(z != E(Ii))"]
+
+# 1. Estandarizar variable
+z_calidad <- as.numeric(scale(perga_radioind$prop_calidad))
+
+# 2. Calcular rezago espacial
+rezago_calidad <- lag.listw(
+  pesos_reina,
+  z_calidad,
+  zero.policy = TRUE
+)
+
+# 4. Clasificar cuadrantes LISA
+perga_radioind$cluster_calidad <- case_when(
+  z_calidad >= 0 & rezago_calidad >= 0 ~ "Alto-Alto",
+  z_calidad < 0 & rezago_calidad < 0 ~ "Bajo-Bajo",
+  z_calidad >= 0 & rezago_calidad < 0 ~ "Alto-Bajo",
+  z_calidad < 0 & rezago_calidad >= 0 ~ "Bajo-Alto"
+)
+
+table(perga_radioind$cluster_calidad)
+
+
+```
+
+```{r}
+perga_radioind$cluster_calidad_sig <- ifelse(
+  perga_radioind$lisa_p_calidad < alfa,
+  perga_radioind$cluster_calidad,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_calidad_sig)
+```
+
+```{r}
+mapa_lisa_calidad <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_calidad_sig), color = NA) +
   scale_fill_manual(
     values = colores_cluster,
-    name = "Cluster LISA\n(Proporción NBI)"
+    name = "Cluster LISA\n(Calidad constructiva)"
   ) +
   labs(
-    title = "Clusters LISA de proporción de Hogares con NBI (p < 0.05)"
+    title = "Clusters LISA de proporción de hogares con déficit constructivo (p < 0.05)"
   ) +
   theme_minimal()
 
-mapa_lisa_nbi_prop
+mapa_lisa_calidad
 ```
 
 #### *Autocorrelación Espacial: Getis Ord GI*
@@ -1436,6 +1497,16 @@ perga_radioind$cluster_gi_nbi <- dplyr::case_when(
 
 
 table(perga_radioind$cluster_gi_nbi)
+```
+
+```{r}
+perga_radioind$cluster_calidad_sig <- ifelse(
+  perga_radioind$lisa_p_calidad < 0.05,
+  perga_radioind$cluster_calidad,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_calidad_sig)
 ```
 
 ```{r}
@@ -1644,10 +1715,10 @@ El resultado confirma autocorrelación espacial positiva y estadísticamente sig
 
 El rango 7 indica que el valor observado quedó entre los valores más bajos de la distribución de permutaciones. El p-value permite rechazar la hipótesis nula al 5%.
 
-### **Comparación final: Geary Monte Carlo**
+#### ***Comparación final: Geary Monte Carlo***
 
 | Variable | Geary C | p-value | Interpretación |
-|----|----|----|----|
+|------------------|------------------|------------------|------------------|
 | Proporción NBI | 0,83393 | 0,007 | Autocorrelación positiva significativa |
 | Proporción desagüe deficitario | 0,33733 | 0,001 | Autocorrelación positiva muy marcada |
 
@@ -1707,3 +1778,490 @@ El rango observado igual a 1 indica que el Geary C observado fue el menor de los
 Una precisión: con 999 permutaciones, `p = 0,001` es el mínimo valor que puede reportar esta prueba. No significa que el valor p real sea exactamente 0,001.
 
 Con esto cerramos Geary para desagüe. Tenemos evidencia muy fuerte de que el déficit de desagüe no se distribuye aleatoriamente, sino que presenta agrupamientos territoriales.
+
+```{r}
+perga_radioind <- perga_radioind |>
+  mutate(prop_calidad = hogares_con_deficit_en_la_calidad_de_la_construccion / total_de_hogares)
+summary(perga_radioind$prop_calidad)
+
+```
+
+```{r}
+moran.test(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+library(ggplot2)
+
+moran_comparativo <- data.frame(
+  variable = c("NBI", "Déficit de desagüe", "Calidad construccion"),
+  moran_I = c(0.1817, 0.7018, 0.3030)
+)
+
+ggplot(moran_comparativo, aes(x = variable, y = moran_I)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = round(moran_I, 3)), vjust = -0.5) +
+  labs(
+    title = "Autocorrelación espacial global en Pergamino",
+    subtitle = "Comparación del índice de Moran",
+    x = "Variable",
+    y = "Moran I"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+geary.test(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+spdep::moran.plot(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE,
+  labels = FALSE,
+  xlab = "Proporción de hogares con NBI",
+  ylab = "Rezago espacial de la proporción de NBI",
+  main = "Diagrama de dispersión de Moran - NBI"
+)
+```
+
+#### *Regresion Espacial*
+
+Modelo OLS
+
+```{r}
+base_ols <- perga_radioind |>
+  st_drop_geometry() |>
+  select(
+    codigo_radio,
+    prop_nbi,
+    poblacion_total,
+    prop_sin_secundario
+  ) |>
+  tidyr::drop_na()
+```
+
+```{r}
+modelo_ols <- lm(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols
+)
+```
+
+```{r}
+summary(modelo_ols)
+```
+
+```{r}
+car::vif(modelo_ols)
+```
+
+```{r}
+moran.test(
+  residuals(modelo_ols),
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+El resultado indica que:
+
+- Los radios con residuos positivos tienden a estar próximos a radios con residuos positivos.
+
+- Los radios con residuos negativos tienden a estar próximos a radios con residuos negativos.
+
+Es decir, los errores del modelo no están distribuidos espacialmente de manera aleatoria.
+
+**¿Qué nos está diciendo esto?**
+
+Que nuestro OLS deja un patrón territorial sin explicar. Incluso después de incorporar las dos variables explicativas, sigue existiendo una estructura espacial en aquello que el modelo no logra explicar.
+
+Esto no demuestra por sí solo cuál es la causa de esa estructura.
+
+```{r}
+pruebas_lm <- spdep::lm.RStests(
+  modelo_ols,
+  pesos_reina,
+  test = c("LMlag", "LMerr", "RLMlag", "RLMerr"),
+  zero.policy = TRUE
+)
+
+pruebas_lm
+```
+
+las pruebas convencionales detectan las dos formas de dependencia espacial, pero las robustas inclinan la evidencia hacia el modelo de error espacial (SEM).
+
+- LM-lag: encontramos evidencia de dependencia espacial en la variable NBI.
+
+- LM-error: encontramos evidencia de dependencia espacial en los errores.
+
+Por separado, ambas alternativas parecen posibles. Todavía no podemos elegir entre ellas.
+
+## **2. Pruebas LM robustas**
+
+Acá está la parte más importante.
+
+| Prueba           | Estadístico | p-valor | Resultado        |
+|------------------|-------------|---------|------------------|
+| LM-lag robusto   | 0.89446     | 0.3443  | No significativo |
+| LM-error robusto | 3.9357      | 0.04727 | Significativo    |
+
+Evidencia favorable a SEM
+
+Interpretación:
+
+**LM-lag robusto (p = 0.3443)**
+
+No encontramos evidencia estadística suficiente para sostener un rezago espacial de NBI una vez que controlamos por la posible dependencia espacial del error.
+
+**LM-error robusto (p = 0.04727)**
+
+La evidencia de dependencia espacial en los errores se mantiene incluso al controlar por la posible dependencia tipo rezago.
+
+Por lo tanto, la evidencia apunta hacia un modelo SEM (*Spatial Error Model*).
+
+## **3. ¿Qué nos está diciendo esto para Pergamino?**
+
+Recordemos nuestras dos hipótesis:
+
+- SAR: el NBI de un radio está relacionado con el NBI de sus vecinos.
+
+- SEM: existen factores territoriales omitidos que afectan a radios próximos y generan errores espacialmente relacionados.
+
+Nuestros resultados favorecen la segunda interpretación.
+
+Esto no demuestra que exista un factor compartido específico. Pero es compatible con la posibilidad de que características territoriales no incorporadas en el OLS estén relacionadas espacialmente.
+
+Por ejemplo, condiciones de infraestructura, características del entorno urbano o diferencias históricas en la provisión de servicios.
+
+Modelo SEM
+
+```{r}
+modelo_sem <- spatialreg::errorsarlm(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols,
+  listw = pesos_reina,
+  zero.policy = TRUE
+)
+
+summary(modelo_sem)
+```
+
+Lambda mide la dependencia espacial de los errores.
+
+Su valor positivo (0.24887) indica que existe una relación espacial positiva entre los componentes del error de radios vecinos.
+
+Y como su p-valor es 0.008, esa dependencia es estadísticamente significativa.
+
+**Interpretación territorial:** hay una estructura espacial en los factores no observados por nuestro modelo. Los radios vecinos tienden a compartir parte de aquello que el modelo no logra explicar.
+
+Importante: lambda no significa que el 24,8 % del NBI sea explicado por los vecinos. Tampoco identifica qué factores omitidos producen esa dependencia.
+
+## **2. ¿Qué pasó con nuestras variables explicativas?**
+
+| Variable                | Coeficiente | p-valor      | Resultado     |
+|-------------------------|-------------|--------------|---------------|
+| Población total         | 0.000021007 | 0.04242      | Significativa |
+| Sin secundario completo | 0.203315    | 6.97 × 10⁻¹³ | Significativa |
+
+Las dos variables mantienen coeficientes positivos y significativos.
+
+Hay algo interesante respecto del OLS:
+
+| Variable       | OLS         | SEM         |
+|----------------|-------------|-------------|
+| Población      | 0.000025109 | 0.000021007 |
+| Sin secundario | 0.193800    | 0.203315    |
+
+Los coeficientes cambian, pero conservan el signo.
+
+Esto indica que, al modelar la dependencia espacial de los errores, obtenemos una estimación diferente de la relación entre nuestras variables explicativas y el NBI.
+
+No implica causalidad.
+
+## **3. ¿Mejoró el ajuste respecto del OLS?**
+
+Tenemos los siguientes resultados:
+
+| Indicador      | OLS     | SEM      |
+|----------------|---------|----------|
+| Log likelihood | —       | 320.1284 |
+| AIC            | -624.81 | -630.26  |
+
+Mejor AIC para SEM
+
+El AIC disminuye de -624.81 a -630.26.
+
+Una disminución indica una mejora relativa del ajuste, teniendo en cuenta la cantidad de parámetros estimados.
+
+La diferencia es:
+
+\\\[ \\Delta AIC = -630.26 - (-624.81) = -5.45 \\\]
+
+Esto favorece al SEM frente al OLS.
+
+La estimación del modelo SEM evidencia una dependencia espacial positiva y significativa en los términos de error. Esto sugiere que existen factores territoriales no incorporados en el modelo que podrían estar espacialmente relacionados y contribuir a explicar la distribución del NBI en Pergamino.
+
+```{r}
+moran.test(
+  residuals(modelo_sem),
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+Este es un resultado importante:
+
+| Criterio                      | OLS          | SEM              |
+|-------------------------------|--------------|------------------|
+| AIC                           | -624.81      | -630.26          |
+| Log likelihood                | Por calcular | 320.1284         |
+| Dependencia espacial residual | Sí           | No significativa |
+
+Modelo SDM
+
+```{r}
+modelo_sdm <- spatialreg::lagsarlm(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols,
+  listw = pesos_reina,
+  Durbin = TRUE,
+  zero.policy = TRUE
+)
+
+summary(modelo_sdm)
+```
+
+Esto indica que, una vez incorporadas las variables explicativas y sus rezagos espaciales, persiste una asociación espacial positiva en la variable dependiente.
+
+En términos territoriales: el NBI de un radio presenta una relación espacial con el NBI de los radios vecinos, más allá de las variables explicativas incluidas en el modelo.
+
+No debemos interpretar ese 0.23968 como un porcentaje de NBI explicado por los vecinos.
+
+##### **2. Las variables explicativas**
+
+| Variable                | Coeficiente | p-valor  | Interpretación           |
+|-------------------------|-------------|----------|--------------------------|
+| Población               | 0.00000553  | 0.69174  | No significativa         |
+| Sin secundario completo | 0.23038     | \< 0.001 | Positiva y significativa |
+| Rezago de población     | 0.00001891  | 0.27918  | No significativo         |
+| Rezago de educación     | -0.09314    | 0.08170  | No significativo al 5 %  |
+
+La proporción de personas sin secundario completo conserva una asociación positiva y significativa con el NBI del propio radio.
+
+En cambio, los rezagos de las dos variables explicativas no alcanzan significación estadística al 5 %. El de educación queda relativamente cerca, pero con p = 0.0817 no corresponde declararlo significativo bajo ese umbral.
+
+Esto significa que el modelo no encuentra evidencia suficiente para sostener que la población o la educación de los radios vecinos tengan un efecto adicional estadísticamente significativo.
+
+##### **3. Diagnóstico de los residuos**
+
+El resultado final informa:
+
+- LM test for residual autocorrelation = 1.1833.
+
+- p-valor = 0.27669.
+
+No encontramos evidencia estadísticamente significativa de autocorrelación espacial residual.
+
+Esto es favorable: el SDM parece haber capturado la dependencia espacial que detectábamos en los residuos del OLS.
+
+##### **4. Comparación preliminar con el SEM**
+
+Tenemos estos resultados:
+
+| Indicador                          | SEM             | SDM          |
+|------------------------------------|-----------------|--------------|
+| Log-likelihood                     | 320.1284        | 321.8826     |
+| AIC                                | -630.26         | -629.77      |
+| Dependencia espacial               | Lambda = 0.2489 | Rho = 0.2397 |
+| Parámetro espacial significativo   | Sí              | Sí           |
+| Autocorrelación residual detectada | No, según Moran | No, según LM |
+
+El SDM tiene mayor log-likelihood, pero el SEM tiene un AIC ligeramente menor. La diferencia es de apenas 0.49 puntos: **no hay una ventaja contundente de uno sobre el otro**.
+
+Por ahora, el SEM es una especificación más parsimoniosa y está respaldada por las pruebas LM robustas. El SDM, sin embargo, merece conservarse como modelo alternativo.
+
+```{r}
+impactos_sdm <- spatialreg::impacts(
+  modelo_sdm,
+  listw = pesos_reina,
+  R = 1000
+)
+
+summary(impactos_sdm, zstats = TRUE, short = TRUE)
+```
+
+ay un resultado que merece atención: **el efecto total es significativo, aunque los efectos directo e indirecto por separado no lo sean**.
+
+Esto puede ocurrir porque el efecto total combina ambos componentes y su incertidumbre se calcula teniendo en cuenta su covarianza.
+
+Por lo tanto, podemos decir que existe una asociación positiva entre la población y el NBI cuando consideramos el efecto espacial total, pero no tenemos evidencia suficiente para identificar por separado un efecto propio del radio o uno de sus vecinos.
+
+- **Efecto directo:** positivo y significativo. Una mayor proporción de personas sin secundario completo se asocia con un mayor NBI en el mismo radio.
+
+- **Efecto indirecto:** negativo, pero no significativo. No podemos afirmar que la proporción de personas sin secundario completo de los radios vecinos tenga un efecto sobre el NBI del radio analizado.
+
+- **Efecto total:** positivo y significativo. La asociación global sigue siendo positiva.
+
+##### **¿Qué nos está diciendo el SDM?**
+
+Podemos sintetizar los resultados así:
+
+**Población total**
+
+Efecto directo
+
+No significativo
+
+Efecto indirecto
+
+No significativo
+
+Efecto total
+
+Positivo y significativo
+
+**Proporción sin secundario completo**
+
+Efecto directo
+
+Positivo y significativo
+
+Efecto indirecto
+
+No significativo
+
+Efecto total
+
+Positivo y significativo
+
+La dimensión educativa presenta una asociación positiva robusta con el NBI dentro del propio radio. En cambio, no encontramos evidencia estadística de efectos indirectos significativos para ninguna de las dos variables.
+
+## **4. ¿Qué modelo elegiríamos?**
+
+Recuperemos la comparación:
+
+| Modelo | AIC         | Log-verosimilitud |
+|--------|-------------|-------------------|
+| OLS    | -624.81     | —                 |
+| SEM    | **-630.26** | 320.13            |
+| SDM    | -629.77     | **321.88**        |
+
+El SEM tiene el AIC más bajo, pero la diferencia con el SDM es de apenas 0.49. No es una diferencia que permita establecer una superioridad clara.
+
+El SDM, por su parte, permite examinar efectos directos e indirectos y aporta una lectura más amplia de las relaciones espaciales.
+
+**Mi interpretación:** conservaría el SEM como modelo preferido por parsimonia, pero presentaría el SDM como modelo alternativo y analizaría sus impactos. La decisión debe justificarse por la combinación de diagnóstico, ajuste y objetivos de investigación, no solamente por el AIC.
+
+Preparación de la red
+
+```{r }
+perga_radioind <- perga_radioind |>
+  mutate(
+    prop_sin_secundario =
+      personas_sin_secundario_completo / poblacion_total
+  )
+```
+
+```{r Calcular centralidad de cercanía sobre la red dirigida}
+centralidad_cercania <- igraph::closeness(
+  perganet_clean,
+  mode = "out",
+  weights = E(perganet_clean)$longitud_arista,
+  normalized = TRUE
+)
+```
+
+```{r Extraer los nodos de la red como objeto espacial}
+nodos_centralidad <- perganet_clean |>
+  activate(nodes) |>
+  st_as_sf()
+```
+
+```{r Incorporar la centralidad a los nodos}
+
+nodos_centralidad$closeness <- centralidad_cercania
+
+```
+
+```{r Join espacial entre nodos y radios}
+nodos_radio <- st_join(
+  nodos_centralidad,
+  perga_radioind,
+  join = st_within
+)
+```
+
+```{r Agrupar y calcular promedio}
+centralidad_radio <- nodos_radio |>
+  filter(!is.na(codigo_radio)) |>
+  group_by(codigo_radio) |>
+  summarise(
+    centralidad_promedio = mean(closeness, na.rm = TRUE),
+    cantidad_nodos = n(),
+    .groups = "drop"
+  )
+```
+
+```{r Incorporar la variable al df principal   }
+perga_radioind <- perga_radioind |>
+  left_join(
+    centralidad_radio |>
+      st_drop_geometry() |>
+      select(codigo_radio, centralidad_promedio),
+    by = "codigo_radio"
+  )
+```
+
+```{r}
+
+```
+
+```{r}
+base_modelo <- perga_radioind |>
+  st_drop_geometry() |>
+  select(
+    codigo_radio,
+    prop_nbi,
+    poblacion_total,
+    prop_sin_secundario,
+    centralidad_promedio
+  ) |>
+  tidyr::drop_na()
+```
+
+```{r}
+cor(
+  base_modelo |>
+    select(
+      poblacion_total,
+      prop_sin_secundario,
+      centralidad_promedio
+    ),
+  use = "complete.obs"
+)
+```
+
+```{r}
+modelo_ols <- lm(
+  prop_nbi ~ poblacion_total +
+    prop_sin_secundario +
+    centralidad_promedio,
+  data = base_modelo
+)
+
+summary(modelo_ols)
+```
+
+El R² indica que las tres variables explicativas, consideradas conjuntamente, dan cuenta del 53,98 % de la variabilidad observada en `prop_nbi`.
+
+El contraste F indica que el modelo, en conjunto, es estadísticamente significativo.
