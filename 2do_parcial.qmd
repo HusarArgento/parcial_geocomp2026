@@ -1886,9 +1886,6 @@ perga_radioind <- perga_radio |>
 sum(is.na(perga_radioind$poblacion_total))
 
 
-
-
-
 ```
 
 ```{r}

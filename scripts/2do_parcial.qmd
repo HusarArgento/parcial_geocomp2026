@@ -1,0 +1,3414 @@
+---
+title: "Parcial2Informe"
+format: html
+editor: visual
+editor_options: 
+  chunk_output_type: inline
+---
+
+#### *Librerias*
+
+```{r Librerias}
+library(tidyverse)
+library(sf)
+library(geos)
+library(dbscan)
+library(leaflet)
+library(igraph)
+library(tidygraph)
+library(sfnetworks)
+library(osmdata)
+library(units)
+library(mapview)
+library(dbscan)
+library(ggpubr)
+library(janitor)
+library(spdep)
+options(scipen = 999)
+
+```
+
+### 1er Parcial
+
+#### Obtención de la red desde OSM
+
+##### Descarga 
+
+```{r Descarga}
+#1. Área de estudio (polígono real, no bbox)
+PERGAMINO <- getbb("Pergamino, Buenos Aires, Argentina",
+                   format_out = "sf_polygon")
+# si devuelve una lista o varios polígonos, quedate con el primero/mayor:
+# PERGAMINO <- PERGAMINO[[1]]  (si es lista)
+PERGAMINO <- st_make_valid(st_transform(PERGAMINO, 4326))
+
+# 2. Carpeta de descarga
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+
+# 3. Tipos de vía
+tipos <- c("motorway", "motorway_link", "trunk", "trunk_link",
+           "primary", "primary_link", "secondary", "secondary_link",
+           "tertiary", "tertiary_link", "unclassified", "residential",
+           "living_street")
+
+# 4. Descarga + lectura filtrada
+calles_osm <- oe_get(
+  place = "Argentina",
+  layer = "lines",
+  provider = "geofabrik",
+  download_directory = "data/raw",
+  boundary = PERGAMINO,
+  boundary_type = "clipsrc",     # recorta al polígono
+  query = "SELECT * FROM lines WHERE highway IN ('motorway','motorway_link','trunk','trunk_link','primary','primary_link','secondary','secondary_link','tertiary','tertiary_link','unclassified','residential','living_street')",
+  #query = paste0(
+  #  "SELECT * FROM lines WHERE highway IN ('",
+  # paste(tipos, collapse = "','"), "')"
+  #),
+  extra_tags = c("maxspeed", "oneway", "lanes", "surface", "name"),
+  quiet = FALSE
+)
+```
+
+##### Verificaciones
+
+```{r Verificaciones}
+class(calles_osm)
+names(calles_osm)
+nrow(calles_osm)
+st_geometry_type(calles_osm)
+st_crs(calles_osm)
+file.info(list.files("data/raw", pattern = "\\.pbf$", full.names = TRUE))[, c("size", "mtime")]
+
+st_area(PERGAMINO) |> set_units("km2")
+leaflet() |> addTiles() |> addPolygons(data = st_transform(PERGAMINO, 4326))
+```
+
+Descarga de la red vial:
+
+ - Fuente: OpenStreetMap, mediante extracto de Geofabrik. #- Herramienta: osmextract, función oe_get().
+
+\- Área de estudio: Pergamino, Buenos Aires.
+
+\- Filtro: categorías seleccionadas de la etiqueta highway.
+
+\- Atributos adicionales: maxspeed, oneway, lanes, surface y name.
+
+\- Cantidad obtenida: 2.846 registros.
+
+\- Formato: objeto espacial sf.
+
+\- Geometría: MULTILINESTRING.
+
+\- Sistema de referencia: WGS 84 (EPSG:4326).
+
+\- 05-11-2026 15:09
+
+#### Preparación de datos
+
+##### Reproyecciones, casteos y redondeos
+
+```{r Reproyeccion}
+#Reproyectamos
+calles_per <- st_transform(calles_osm, 5347)
+st_crs(calles_per)
+
+#Limpiar geometrías vacías, duplicadas o con errores; convertir MULTILINESTRING  a LINESTRING
+
+##Verificaciones
+summary(calles_per) #Estadisticas del callejero
+sum(st_is_empty(calles_per)) # Corroborar geometrías vacías
+sum(!st_is_valid(calles_per)) # Corroborar geometrías inválidas
+table(st_geometry_type(calles_per)) # Corroborar tipologias geométricas
+nrow(calles_per) # Verificar cantidad  de geometrías
+table(calles_per$highway, useNA = "ifany")# distribucion x tipos de vía
+table(calles_per$maxspeed)
+
+#El hechicero castea
+st_geometry_type(calles_per) |> table() 
+calles_line <- st_cast(calles_per, "LINESTRING") ## Casteamos de Multistring a Line cuan Gandalf en Moria 
+st_geometry_type(calles_line) |> table() # Después
+
+mapview(calles_line)
+
+```
+
+```{r Redondeo}
+#Redondeo, por precaucion trabajamos con una copia
+calles_linered <- calles_line
+st_geometry(calles_linered) <- st_geometry(calles_linered) |>
+  lapply(function(x) round(x, 0)) |>
+  st_sfc(crs = st_crs(calles_linered))
+
+#calles_linered <- st_snap_to_grid(calles_line, size = 1)
+#No funciona, me dice que no está disponible para esta version de R, la ultima 4.6.2
+
+table(calles_linered$highway, DOBLE_MANO = calles_linered$oneway, exclude = NULL) #vemos al inerior
+
+```
+
+##### Imputaciones: Velocidades  y doble mano
+
+```{r}
+## Imputamos a doble mano todas las calles que no están clasificadas
+calles_linered <- calles_linered |>
+  mutate(oneway = ifelse(is.na(oneway), "no", oneway))
+
+### Duplicamos calles con doblevía
+calle_aux <- calles_linered |> filter(oneway == "no") |> st_reverse()
+calles_linered <- rbind(calles_linered, calle_aux)
+
+
+
+```
+
+##### Investigando para imputar
+
+Imputacion de Velocidades: ¡PROBLEMA!
+
+La mayoría de las calles residenciales y algunas avenidas arrojan NA en sus velociddades llegamos a esta conclusión mirando el siguiente grafico
+
+```{r Grafico exploratorio 1}
+#Graficamos para explorar. 
+ggplot(calles_linered) +
+  geom_sf(aes(color = is.na(maxspeed)), linewidth = 0.5) +
+  scale_color_manual(
+    values = c("TRUE" = "gray80", "FALSE" = "firebrick"),
+    labels = c("TRUE" = "Sin velocidad (NA)", "FALSE" = "Con velocidad")
+  ) +
+  theme_minimal() +
+  labs(color = "Estado")
+```
+
+```{r Tablas }
+#Exploramos con tablitas
+table(calles_per$highway, calles_linered$maxspeed, useNA = "ifany")
+
+calles_linerer %>%
+  st_drop_geometry() %>%
+  count(highway, maxspeed, sort = TRUE)
+
+calles_linered %>%
+  st_drop_geometry() %>%
+  filter(
+    highway %in% c("primary", "secondary", "tertiary", "trunk"),
+    is.na(maxspeed)
+  ) %>%
+  with(table(name, highway))
+```
+
+```{r Grafico por tipo de vias }
+#Grafico para ver tipos de vias
+ggplot(calles_per) +
+  geom_sf(aes(color = highway), linewidth = 0.5) +
+  scale_color_brewer(palette = "Paired") +
+  theme_minimal() +
+  labs(
+    title = "Red vial de Pergamino por tipo de vía",
+    subtitle = "Clasificación según OpenStreetMap (highway)",
+    color = "Tipo de vía"
+  ) +
+  theme(
+    plot.title = element_text(face = "bold", size = 12),
+    legend.position = "right"
+  )
+```
+
+Posiblemente se deba a conflicto municipal que busca reformar velocidades, el proyecto de ley está en discusion, pero el municipio procedió de manera unilateral instalando ya en calle la cartelería de la reforma, sin haber sido aprobada la misma. El proyecto busca reducir velocidades de avenidas a 40 km/h y afecta a varias residenciales. Vamos a imputar las velocidades teniendo en cuenta el articulo 51 de la Ley Nacional de transito 24449 y la ley provincial 13.927. El nuevo proyecto busca En Pergamino, corredores troncales y de gran movimiento (como Avenida de Mayo, Colón, Ameghino, Paraguay, Rocha, Hipólito Yrigoyen y Juan B. Justo) están  señalizados a 40 km/h, pero legalmente como la reforma no se votó. Vamos a imputarle 60 km/h de acuerdo a ley provincial y nacional.
+
+```{r Imputacion 2}
+#Verificamos las avenidas mencionadas en el proyecto de ley
+calles_per <- calles_linered %>% 
+  filter(grepl("Colón|Ameghino|Paraguay|Rocha|Yrigoyen|Justo", name, ignore.case = TRUE)) %>% 
+  select(name, highway, maxspeed)
+
+#Imputamos
+calles_lineimp <- calles_linered |>
+  mutate(
+    maxspeed = case_when(
+      is.na(maxspeed) & grepl("Juan B. Justo|Ameghino|Paraguay|Colón|Rocha|Yrigoyen", name, ignore.case = TRUE) ~ 60, 
+      is.na(maxspeed) & highway == "residential" ~ 40, 
+      !is.na(maxspeed) ~ as.numeric(maxspeed), 
+      TRUE ~ 40)
+  )
+
+##Longitud
+#Medimos:
+calles_lineimp <- calles_lineimp |>
+  mutate(
+    longitud = st_length(geometry)
+  )
+
+#Verificamos estadisticas para construir los rangos o umbrales
+
+summary(calles_lineimp$longitud)
+# Min.   1st Qu.  Median    Mean    3rd Qu.  Max. 
+#0.00   73.59   110.63    169.92  216.51   1832.31 
+
+#Hacemos una columna nueva para mantener la de unidades y que quede explicitada
+#la distancia en metros. La decision se justifica en mantener una columna con las 
+#unidades originales, para tenerla a disposicion para futuras operaciones espaciales
+#y que si algun otro usuario toma el codigo sepa en que unidad de medida  estan expresadas
+
+calles_lineimp <- calles_lineimp %>%
+  mutate(longitud_m = as.numeric(st_length(calles_lineimp)))
+
+calles_lineimp |>
+  filter(longitud_m == 0)
+#Simple feature collection with 34 features and 17 fields
+#Es decir 17 calles de 0 metros.
+```
+
+```{r Clasificacion}
+#Vamos a clasificar por tramos para ver mejor que ocurre
+
+lineint <- calles_lineimp |>  
+  mutate(intervalos = case_when(
+    longitud_m > 0  & longitud_m <= 1  ~ "0-1 m",  
+    longitud_m > 1  & longitud_m <= 5  ~ "1-5 m",
+    longitud_m > 5  & longitud_m <= 10 ~ "5-10 m",
+    longitud_m > 10 & longitud_m <= 20 ~ "10-20 m",
+    longitud_m > 20 & longitud_m <= 50 ~ "20-50 m",
+    longitud_m > 50                    ~ "+ 50 m",
+    TRUE                               ~ "0 m o inválidos" 
+  )
+  )
+
+summary(lineint$intervalos)
+```
+
+```{r Corroboraciones antes de construir la red}
+lineint %>%
+  st_drop_geometry() %>%
+  count(intervalos, sort = TRUE)
+
+#1          + 50 m 3982
+#2         20-50 m  478
+#3         10-20 m  209
+#4          5-10 m   99
+#5           1-5 m   50
+#6 0 m o inválidos   34
+#7           0-1 m   20
+
+table(lineint$intervalos)
+#+ 50 m           0-1 m    0 m o inválidos           1-5 m         10-20 m         20-50 m          5-10 m 
+# 3982              20              34              50             209             478              99 
+
+calles_clean <- lineint |> 
+  filter(longitud_m > 2) 
+
+#Como ultimo paso antes de construir la red, vamos a establecer un corte operativo de 2metros
+#en las calles con el objeto de remover inconsistencias derivadas de la descarga de OSM, si nos 
+#fijamos en las tablas , esto equivale al 2% y, en términos de movilidad urbana real, 
+#un tramo de calle o avenida menor a 2 metros tiene una  funcionalidad casi nula  para el 
+#tránsito vehicular o peatonal macro 
+```
+
+#### Armado de la Red Urbana
+
+##### Red
+
+```{r}
+perga_net <- as_sfnetwork(lineint, directed = TRUE)
+```
+
+##### Limpieza: Metodologia de los cuatro pasos: Subdividir, simplificar, simplificar intersecciones y suavizar
+
+```{r Limpieza}
+ 
+# Subdividir (2) -> Simplificar (1) -> Simplificar intersectiones (4) -> Suavizar de pseudo nodes (3)
+# 1. Subdividir: Corta las líneas en cada intersección geométrica (cuando se 
+#cruzan ) Necesitamos que cada tramo entre intersecciones sea una arista independiente 
+#antes de empezar a fusionar o simplificar nodos..
+perga_net2 <-  perga_net |>
+  convert(to_spatial_subdivision) |>
+  
+  #2. Simplificar: Elimina vértices redundantes que no aportan a la topología 
+  #(reduciendo el peso y la cantidad de puntos innecesarios en el objeto sf).
+  activate("edges") |>
+  arrange(edge_length()) |>
+  filter(!edge_is_multiple()) |>
+  filter(!edge_is_loop())
+
+#3. Simplificar Intersecciones: Agrupa nodos muy cercanos (por ejemplo, intersecciones 
+#complejas, rotondas desdobladas  en un único nodo. 
+
+# Retener las coordenadas de los nodos.
+clusters <- perga_net2 |>
+  activate("nodes") |>
+  st_coordinates() |>
+  
+  # Nodos dentro de una distancia de 3 (mts) entre sí estarán en el mismo clúster.
+  # A un nodo se le asigna un clúster incluso si es el único miembro de ese clúster.
+  dbscan(eps = 3, minPts = 1) |>
+  pluck("cluster")
+
+perga_net2 <- perga_net2 |>
+  activate("nodes") |>
+  mutate(cls = clusters,               # Sumar la informacion de los clusters a los nodos de la red
+         cmp = group_components()) |>  # Verificar que los  nodos agrupados estén conectados en la red.
+  
+  # Contraer la red (utilizando centroide del clúster y eliminando nodos individuales)
+  convert(to_spatial_contracted,
+          cls, # cmp,
+          simplify = TRUE)
+
+
+# 3. Smooth Pseudo Nodes: elimina pseudonodos, es decir, nodos que no representan 
+#intersecciones reales.
+perga_net2 <- perga_net2 |>
+  convert(to_spatial_smooth)
+
+components(perga_net)$no #Cantidad de componentes: 391
+components(perga_net2)$no #Cantidad de componentes: 32
+components(perga_net2)$csize 
+#Cantidad de aristas de las componentes (tamaño componentes)
+#[1]    4392    3    1   35   23   13    2    1    1    1    1   27   18    1    4    1    2    1    3    2    3    1    2    1
+#[25]    1     1    1    1    1    1    2    2
+
+```
+
+Por otro lado, el tamaño de las componentes (\$csize) nos muestra  que la estructura se concentra masivamente en una componente principal de 4392 elementos, mientras que los 31 fragmentos restantes pertenecen a componentes secundarias o islotes de conectividad perifericos. Para proceder con los análisis de ruteo y accesibilidad, conservaremos solo  la componente principal, descartando las redes secundarias por tratarse de artefactos de digitalización inconclusos.
+
+```{r Componentes}
+# Visualizamos componetes: Extraemos los nodos de la red y lo convertimos en un objeto espacial, 
+# luego extraemos un vector que identifica a que componentes se vincula cada nodo, 
+#luego lo convertimos en factores, es decir variables categoricas, agregandolas a la nueva 
+#columna, "componente".
+
+perganet_aux <- perga_net2 |>
+  st_as_sf("nodes") |>
+  mutate(componente = factor(components(perga_net2)$membership)) |>
+  st_transform(4326)
+
+factpal <- colorFactor(topo.colors(length(unique(perganet_aux$componente))),
+                       perganet_aux$componente)
+
+perganet_aux |>
+  leaflet() |>
+  addTiles() |>
+  addPolygons(data = st_transform(st_as_sf(perga_net2, "edges"), 4326)) |>
+  addCircles(color = ~factpal(componente))
+
+```
+
+Nota especial sobre la componente 4: #Chequeando las geometrias por separado la componente 4 llamo mi atencion especialmente por su rectangular #con lo que podria ser una playa de maniobras, o un circuito cerrado de una fabrica / polo industrial, por sus viales internos. #Se dalo visto en clase, de que no siempre las componentes se deben a errores de digitalizacion, sino que a veces #constituyen infraestructuras espacuales.
+
+##### Componente principal
+
+```{r}
+### Retenemos el componente principal de la red y ponderamos la red por la distancia del eje
+perganet_clean <- perga_net2 |>
+  filter(group_components() == 1) |>    
+  activate("edges") |>
+  mutate(weight = edge_length())        
+
+## Agregamos informacion de componentes a los nodos, a que componente pertenecen 
+perganet_clean <- perganet_clean |>
+  activate("nodes") |>
+  mutate(comp = group_components())
+
+# Reporte de nodos y aristas
+igraph::gorder(perganet_clean) # nodos
+#[1] 4392 nodos
+
+igraph::gsize(perganet_clean)  # ejes
+#[1] 10695
+```
+
+```{r Reporte}
+#El reporte
+resumen_perga <- tibble(
+  red = "Pergamino (Componente Principal)",
+  nodos = igraph::gorder(perganet_clean),
+  ejes = igraph::gsize(perganet_clean),
+  longitud_km = perganet_clean |> 
+    activate("edges") |> 
+    as_tibble() |> 
+    mutate(len = st_length(geometry)) |> 
+    # 1. Extrae los datos de la tabla y los convierte en un vector plano de R
+    pull(len) |> 
+    # 2. Acumula todos los tramos individuales en un único valor total (mantiene la clase de unidad)
+    sum(na.rm = TRUE) |> 
+    # 3. Asegura y fija explícitamente la unidad base del acumulado como metros
+    units::set_units("m") |> 
+    # 4. Realiza la conversión matemática automática de metros a kilómetros
+    units::set_units("km") |> 
+    # 5. Despoja la etiqueta de unidad para dejar un número plano apto para el tibble y round()
+    as.numeric() |> 
+    round(2),
+  grado_medio = mean(igraph::degree(perganet_clean)) |> round(2),
+  densidad = igraph::edge_density(perganet_clean) |> round(6)
+)
+```
+
+Tenemos 4392 Nodos es decir el total de intersecciones de la zona urbana de Pergamino  10.695 aristas o tramos viales dirigidos. Por otro lado, el grado medio 4.87 nos dice que tenemos casi 5 conexiones por nodo, por lo cual seguramente convergen esquinas de 3 y 4 ramas, como el caso del CID Campeador en CABA, sumado al efecto del grafo dirigido (aristas de doble sentido contabilizadas en ambas direcciones). La densidad de una red mide  el porcentaje de conexiones reales frente al total de conexiones teóricas posibles si cada nodo estuviera conectado directamente con todos los demás al mismo tiempo. El número de aristas reales es de 10.695, con un porcentaje de 0.05% muestra una proporcion realmente pequeña. Si la densidad diera cercana a 1, significaría que la ciudad es un entramado del caos en la que cada esquina tendría  una autopista directa hacia cualquier otro punto de la ciudad.
+
+Seria interesante compararla con CABA, y con megaurbes como Chongqing en China. Ademas es ideal para pensar esas marañas para pensar las megalopolis distopicas de generos literarios como el cyberpunk
+
+```{r}
+#Hacemos grafico
+ggplot() +
+  # Dibujamos las aristas coloreadas según maxspeed_imp como factor
+  geom_sf(
+    data = st_as_sf(perganet_clean, "edges"), 
+    aes(color = as.factor(maxspeed_imp)), 
+    linewidth = 0.6, 
+    alpha = 0.85
+  ) +
+  scale_color_viridis_d(
+    name = "Velocidad\n(km/h)",
+    option = "viridis", 
+    na.value = "grey80"
+  ) + 
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 12),
+    plot.background = element_rect(fill = "white", color = NA) 
+  ) +
+  labs(title = "Jerarquía Vial de Pergamino")
+```
+
+```{r}
+#Hacemos grafico
+ggplot() +
+  # Dibujamos las aristas coloreadas según maxspeed_imp como factor
+  geom_sf(
+    data = st_as_sf(perganet_clean, "edges"), 
+    aes(color = as.factor(maxspeed_imp)), 
+    linewidth = 0.6, 
+    alpha = 0.85
+  ) +
+  scale_color_viridis_d(
+    name = "Velocidad\n(km/h)",
+    option = "viridis", 
+    na.value = "grey80"
+  ) + 
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold", size = 12),
+    plot.background = element_rect(fill = "white", color = NA) 
+  ) +
+  labs(title = "Jerarquía Vial de Pergamino")
+```
+
+#### Ruteo
+
+```{r Distancuia}
+POI <- data.frame(
+  poi  = c("Parque General San Martin",
+           "Hospital San Jose",
+           "Instituto Superior JVG",
+           "Centro Civico", 
+           "Barrio Guemes Norte"),
+  tipo = "Orig",
+  x    = c(-60.5727, -60.5857, -60.5816, -60.5747, -60.5996),   # longitud
+  y    = c(-33.9066, -33.9101, -33.8923, -33.8972, -33.8867)    # latitud
+) |>
+  st_as_sf(coords = c("x", "y"), crs = 4326) |>   # tabla -> objeto sf
+  st_transform(st_crs(perganet_clean))                     # al mismo CRS que las calles
+
+#Ahora incrustamos}
+perganet_blend <- perganet_clean |>
+  activate("nodes") |> 
+  st_network_blend(POI) |> #incrusto puntos
+  activate("edges") |>
+  mutate(weight = edge_length()) |> #recalculo aristas
+  activate("nodes")
+
+# Matriz de costos para los POI - ponderada por longitud (5x5)
+cost_matrix <- st_network_cost(
+  perganet_blend,
+  from = POI,
+  to = POI,   #la principial diferencia con el ejercicio que vimos de plazas y escuelas, aca es entr los puntos
+  weights = "weight"
+)
+rownames(cost_matrix) <- POI$poi
+colnames(cost_matrix) <- POI$poi
+# Ver la matriz formateada
+print(cost_matrix)
+
+# Units: [m]
+#                               Parque General San Martin   Hospital San Jose    Instituto Superior JVG
+# Parque General San Martin                     0.000          1731.172               2950.299
+# Hospital San Jose                          2247.467             0.000               2592.803
+# Instituto Superior JVG                     2456.966          2332.539                  0.000
+# Centro Civico                              1481.736          2254.806               1484.538
+# Barrio Guemes Norte                        4295.463          4064.790               1960.592
+
+# Centro Civico     Barrio Guemes Norte
+
+# Parque General San Martin     1833.0993            4563.845
+# Hospital San Jose             2092.4118            4135.132
+# Instituto Superior JVG         975.2294            2115.333
+# Centro Civico                    0.0000            3061.165
+# Barrio Guemes Norte           2915.3189               0.000
+
+
+
+```
+
+```{r Tiempo}
+#1. Construimos la red temporal usando correctamente el campo maxspeed_imp con sus valores reales
+perganet_time <- perganet_blend |>
+  activate("edges") |>
+  mutate(
+    speed_kmh = case_when(
+      !is.na(maxspeed_imp) ~ maxspeed_imp, #Si no es NA va maxspeed_imp sino 40
+      TRUE                 ~ 40
+    ),
+    speed = set_units(speed_kmh, "km/h"),
+    speed = set_units(speed, "m/s"),
+    # Calculamos tiempo real en minutos
+    dist_m = edge_length(),
+    time_sec = dist_m / speed,
+    time_min = set_units(time_sec, "minutes"),
+    # Guardamos el peso temporal limpio (sin unidades)
+    weight_time = drop_units(time_min)
+  ) |>
+  select(geometry, weight, weight_time, maxspeed_imp) |>
+  activate("nodes")
+
+# Matriz de costos temporal (5x5)
+cost_matrix_time <- st_network_cost(
+  perganet_time,
+  from = POI,
+  to = POI,
+  weights = "weight_time"
+)
+rownames(cost_matrix_time) <- POI$poi
+colnames(cost_matrix_time) <- POI$poi
+
+print(cost_matrix_time)
+# 
+#                                 Parque General San Martin   Hospital San Jose    Instituto Superior JVG
+# Parque General San Martin                  0.000000          2.369875               3.789398
+# Hospital San Jose                          3.081857          0.000000               2.839834
+# Instituto Superior JVG                     3.333415          2.479769               0.000000
+# Centro Civico                              2.037436          2.807233               2.088816
+# Barrio Guemes Norte                        5.369822          5.092738               2.806413
+# 
+#                                Centro Civico    Barrio Guemes Norte
+# Parque General San Martin      2.590901            5.651578
+# Hospital San Jose              2.592526            5.093470
+# Instituto Superior JVG         1.473192            2.788012
+# Centro Civico                  0.000000            4.342451
+# Barrio Guemes Norte            4.086161            0.000000
+
+
+```
+
+Los datos muestran la asimetría de la red: de Parque San Martín a  Hospital San José: 1.731m (2,37min), pero de Hospital San José  Parque San Martín: 2.247m (3,08min), por posibles desvios y diseño de la urbe. En el recorrido que va  de Barrio Güemes Norte  a Parque San Martín (4.295m en 5,37min), la presencia de avenidas  (60km/h) que ofician como vasos comunicantes  para la conectividad. Especialmente a tener importancia en el caso de una barrera fisica como es el rio, que produce puntos de estrangulamiento en los puentes. Las avenidas integradoras mas cercanas a las margenes pueden estar aliviando esto y mitigando la fragmentacion territorial.
+
+Lo siguinet es el bloque de centralidad de grado que llegue a hacer para el primer parcial, considero este bloque invalido, dado que no lo hice con una comprension acabada del tema. En el segundo me propuse rehacerlo, con una comprensión mayor del tema y ademas con el objetivo en mente del tema inundaciones. Con lo cual, el segundo parcial arrancará desde acá.
+
+```{r}
+
+#Centralidad de grado
+cent_grado <- igraph::degree(
+  perganet_clean,
+  mode = "all"
+)
+
+length(cent_grado)
+summary(cent_grado)
+
+
+perganet_metrics <- perganet_clean |>
+  activate("nodes") |>
+  mutate(
+    degree        = centrality_degree(mode = "all"),
+    closeness_mts = centrality_closeness(weights = weight, normalized = TRUE),
+    betweenness_mts = centrality_betweenness(weights = weight, normalized = TRUE)
+  ) |>
+  activate("nodes")
+
+#Centralidad de grado, cercania y betweeness en tiempo
+
+perganet_timetrics <- perganet_clean |>
+  activate("edges") |>
+  mutate(
+    speed_kmh = case_when(
+      !is.na(maxspeed_imp) ~ maxspeed_imp,
+      TRUE ~ 40
+    ),
+    speed = set_units(speed_kmh, "km/h") |>
+      set_units("m/s"),
+    dist_m = edge_length(), #calcular longitud de cada arista en mts (5347)
+    time_sec = dist_m / speed, #tiempo en segundo porque los mts de los numeradores se cancelan
+    time_min = set_units(time_sec, "minutes"), #convertimos a minutos
+    weight_time = drop_units(time_min) #quitamos unidades porque centrality necesita numeros planos
+  ) |>
+  activate("nodes") |>
+  mutate(
+    degree           = centrality_degree(mode = "all"),
+    closeness_time   = centrality_closeness(weights = weight_time, normalized = TRUE),
+    betweenness_time = centrality_betweenness(weights = weight_time, normalized = TRUE)
+  ) |>
+  activate("edges") |>
+  mutate(
+    edge_flow = centrality_edge_betweenness( #Intermediacion de aristas:caminos mínimos entre pares de nodos pasan por cada segmento de la red vial
+      weights = weight_time,
+      directed = TRUE
+    )
+  ) |>
+  activate("nodes")
+
+#Tablas de Nodos (Con un map seria computacionalmente mas eficiente)
+
+tabla_max_centralidad_mts <- bind_rows(
+  
+  tabla_nodos_mts |>
+    slice_max(degree, n = 1, with_ties = TRUE) |>
+    transmute(
+      Indicador = "Grado",
+      Nodo = nodo,
+      Valor = degree
+    ),
+  
+  tabla_nodos_mts |>
+    slice_max(closeness_mts, n = 1, with_ties = TRUE) |>
+    transmute(
+      Indicador = "Cercanía",
+      Nodo = nodo,
+      Valor = closeness_mts
+    ),
+  
+  tabla_nodos_mts |>
+    slice_max(betweenness_mts, n = 1, with_ties = TRUE) |>
+    transmute(
+      Indicador = "Intermediación",
+      Nodo = nodo,
+      Valor = betweenness_mts
+    )
+)
+
+tabla_max_centralidad_mts
+
+# Indicador          Nodo     Valor
+# 1 Grado           1943      10       
+# 2 Cercanía        1374      0.000336
+# 3 Intermediación   536      0.152  
+
+
+tabla_nodos_mts |>
+  slice_max(betweenness_mts, n = 10) |>
+  select(nodo, betweenness_mts)
+
+
+# nodo          intermediacion en mts
+
+# 1   536           0.152
+# 2  4224           0.139
+# 3  2828           0.138
+# 4   808           0.131
+# 5    45           0.129
+# 6   171           0.128
+# 7    40           0.127
+# 8  4022           0.126
+# 9  3658           0.126
+# 10  2225           0.126
+
+### Grafico: Intermediacion de Nodos
+p1 <- map(c("degree", "closeness_mts", "betweenness_mts"),
+          function(.x) {
+            ggplot() +
+              geom_sf(
+                data = st_as_sf(perganet_metrics, "edges"),
+                color = "grey"
+              ) +
+              geom_sf(
+                data = st_as_sf(perganet_metrics, "nodes"),
+                aes(color = !!sym(.x), size = !!sym(.x)),
+                alpha = 0.3
+              ) +
+              scale_color_viridis_c(option = "inferno") +
+              labs(title = paste("Centralidad de", .x)) +
+              guides(size = "none") +
+              theme_void() +
+              theme(
+                legend.position = "bottom",
+                legend.text = element_text(angle = 45, hjust = 1)
+              )
+          }
+)
+ggarrange(plotlist = p1, nrow = 2, ncol = 2)
+
+###Intermediacion de Nodos y Aristas
+p1[[length(p1) + 1]] <- ggplot() +
+  geom_sf(
+    data = st_as_sf(perganet_timetrics, "nodes"),
+    color = "grey"
+  ) +
+  geom_sf(
+    data = st_as_sf(perganet_timetrics, "edges"),
+    aes(color = edge_flow, linewidth = edge_flow),
+    alpha = 0.5
+  ) +
+  scale_color_viridis_c(option = "inferno") +
+  labs(
+    title = "Intermediación de los ejes viales",
+    color = "Intermediación"
+  ) +
+  guides(linewidth = "none") +
+  theme_void() +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(angle = 45, hjust = 1)
+  )
+
+ggarrange(plotlist = p1, nrow = 2, ncol = 2)
+
+# Tenemos el nodo 536 con un valor del 15,2%  de intermediacion, lo cual considerable
+# pero si vemos las 10 que le siguen, observaremos que los valores son bastante 
+# por lo tanto no hay una concentracion de la intermediacion sino que se encuentra
+#distribuida entre varios puntos relevantes.Al ver los mapas, se refleja algo más:
+# Se observa un corredor diagonal hacia el este/noreste que puede estar teniendo
+# una función integradora, la intermediación es tanto de nodos como en la de arista,
+# que puede estar introduciendo una función de articulación territorial entre 
+# sectores urbanos separados por una barrera física, es decir arroyo. Los nodos 
+# y segmentos participan en numerosos caminos mínimos entre sectores de ambas márgenes.
+# En cuanto a la cercanía, los valores más elevados se dan  entorno al área central (
+#nucleo urbano) disminuyendo  hacia las periferias. Es decir que desde el núcleo urbano  
+#tiene un nivel de conectividad  más favorable para alcanzar el resto de los nodos 
+#mediante recorridos de menor distancia.
+
+#Tablas globales
+tabla_centralizacion_global <- tibble(
+  Red = c("Métrica (Metros)", "Temporal (Minutos)"),
+  Centr_Grado = c(
+    igraph::centr_degree(as.igraph(perganet_metrics_mts))$centralization |> round(4),
+    igraph::centr_degree(as.igraph(perganet_timetrics))$centralization |> round(4)
+  ),
+  Max_Intermediacion = c(
+    max(V(as.igraph(perganet_metrics_mts))$betweenness_mts, na.rm = TRUE) |> round(2),
+    max(V(as.igraph(perganet_timetrics))$betweenness_time, na.rm = TRUE) |> round(2)
+  ),
+  Max_Cercania = c(
+    max(V(as.igraph(perganet_metrics_mts))$closeness_mts, na.rm = TRUE) |> round(4),
+    max(V(as.igraph(perganet_timetrics))$closeness_time, na.rm = TRUE) |> round(4)
+  )
+)
+
+print(tabla_centralizacion_global)
+
+# Red                     Centr_Grado     Max_Intermediacion   Max_Cercania
+# <chr>                    <dbl>                 <dbl>           <dbl>
+#   1 Métrica (Metros)      0.0006               0.15            0.0003
+# 2 Temporal (Minutos)      0.0006               0.29           0.276 
+
+# La tabla original calcula la centralización global "estándar" (topológica pura) porque no 
+# está pesando por velocidad real en esas líneas; nosotros tuvimos que usar el 
+# máximo porque estamos evaluando una red ponderada real donde las funciones globales 
+# nativas de igraph se ponen quisquillosas.
+
+longitud_media <- igraph::mean_distance(
+  perganet_clean,
+  directed = TRUE,
+  weights = igraph::E(perganet_clean)$weight
+)
+round(longitud_media, 2)
+
+# #Longitud media del camino mínimo: 4165.52 metros, una distancia media de los 
+# caminos minimos de 4,17 kms
+
+### La GRILLA
+nodos_sf <- perganet_metrics |>
+  activate("nodes") |>
+  st_as_sf()
+
+area_estudio <- st_as_sfc(st_bbox(nodos_sf))
+
+
+
+# Grilla hexagonal de 500 metros que cubre al area de estudio, 
+
+grilla_hex_geom <- st_make_grid(
+  area_estudio,
+  cellsize = 500,
+  square = FALSE
+)
+
+grilla_hex <- st_sf(
+  zona_id = seq_along(grilla_hex_geom), #ID  para cada hexágono.
+  geometry = grilla_hex_geom   #Geometrías
+)
+
+#Grafico
+ggplot() +
+  geom_sf(data = grilla_hex, fill = NA, color = "grey70") +
+  geom_sf(data = nodos_sf, color = "red", size = 0.3) +
+  labs(title = "Grilla hexagonal de 500 m sobre la red vial de Pergamino") +
+  theme_minimal()
+
+resumen_hex <- nodos_grilla |>
+  st_drop_geometry() |>
+  group_by(zona_id) |>
+  summarise(
+    centralidad = mean(betweenness_mts, na.rm = TRUE),
+    n_nodos = n() #caclcular centralidad por hexagono 
+  )
+
+grilla_final <- grilla_hex |>
+  left_join(resumen_hex, by = "zona_id") |>
+  mutate(
+    quintil = if_else(
+      !is.na(centralidad),
+      ntile(centralidad, 5),
+      NA_integer_
+    )
+  )
+grilla_final |>
+  st_drop_geometry() |>
+  count(quintil) |>
+  mutate(porcentaje = round(n / sum(n) * 100, 2))
+
+# quintil   n porcentaje
+# 1       1  39       9.75
+# 2       2  38       9.50
+# 3       3  38       9.50
+# 4       4  38       9.50
+# 5       5  38       9.50
+# 6      NA 209      52.25
+
+grilla_final |>
+  st_drop_geometry() |>
+  filter(!is.na(quintil)) |>
+  group_by(quintil) |>
+  summarise(
+    minimo = min(centralidad),
+    maximo = max(centralidad),
+    media = mean(centralidad)
+  )
+
+# quintil   minimo    maximo    media
+# 1         0         0.00187   0.000632
+# 2         0.00191   0.00607   0.00397 
+# 3         0.00630   0.0121    0.00880 
+# 4         0.0121    0.0211    0.0157  
+# 5         0.0215    0.0657    0.0349 
+
+# Observando los  quintiles se identifica  una distribución heterogénea de la importancia
+# en materia de conectividad de los nodos. Las zonas correspondientes al 
+# quintil superior presentan valores  de intermediación aproximadamente 55 veces 
+# mayores que las del quintil inferior. Esto señala la existencia de sectores 
+# donde una mayor proporción de los caminos mínimos entre pares de nodos atraviesa 
+# determinadas intersecciones. 
+```
+
+### 2do Parcial
+
+#### *Centralidad de Grado*
+
+```{r Centralidad de Grado}
+#| echo: true
+cent_grado <- igraph::degree(
+  perganet_clean,
+  mode = "all"
+)
+
+summary(cent_grado)
+```
+
+Si bien la media es de casi 5 conexiones por nodo, al compararla con la mediana de 4 conexiones advertimos el sesgo que influye por los nodos mas conectados. Si le sumamos a esto el tercer cuartil, vemos que la mayoria de los nodos tienen entre 4 y 6 conexiones, lo cual nos habla de cierta uniformidad. Aun asi, cabe destacar que existen ciertos nodos con unas 8 conexiones en las zonas centricas.
+
+```{r}
+table(cent_grado)
+```
+
+```{r}
+nodos_degree <- perganet_clean |>
+  activate("nodes") |>
+  st_as_sf() |>
+  mutate(cent_grado = cent_grado)
+
+
+mapa_grado <- mapview(
+  nodos_degree,
+  zcol = "cent_grado"
+)
+print(mapa_grado)
+```
+
+```{r}
+
+
+ggplot(
+  data.frame(cent_grado = cent_grado),
+  aes(x = cent_grado)
+) +
+  geom_histogram(
+    binwidth = 1,
+    boundary = 0.5,
+    color = "black",
+    fill = "steelblue"
+  ) +
+  labs(
+    title = "Distribución de la centralidad de grado",
+    subtitle = "Red vial de Pergamino",
+    x = "Grado del nodo",
+    y = "Cantidad de nodos"
+  ) +
+  scale_x_continuous(breaks = seq(1, 10, 1)) +
+  theme_minimal()
+```
+
+```{r}
+nodos_criticos <- nodos_degree |>
+  filter(cent_grado %in% c(9, 10))
+mapview(nodos_criticos, zcol = "cent_grado")
+```
+
+Por otro lado, encontramos un nodo con 9 conexiones perteneciente al punto de confluencia de las Rutas 188, junto con la avenida de entrada Juan Domingo Peron. y 10 conexiones en la zona de loteos y quintas, proximas a las avenidas de entrada y las rutas.
+
+#### *Centralidad de Cercanía*
+
+```{r Centralidad de Cercanía}
+cent_cerca <- igraph::closeness(
+  perganet_clean,
+  mode = "all",
+  weights = igraph::E(perganet_clean)$weights,
+  normalized = TRUE
+)
+summary(cent_cerca)
+
+```
+
+```{r}
+dist_mediall <- 1 / cent_cerca
+summary(dist_mediall)
+```
+
+```{r}
+cent_cerca2 <- igraph::closeness(
+  perganet_clean,
+  mode = "in",
+  weights = igraph::E(perganet_clean)$weights,
+  normalized = TRUE
+)
+summary(cent_cerca2)
+```
+
+```{r}
+dist_mediain <- 1 / cent_cerca2
+summary(dist_mediain)
+```
+
+```{r}
+cent_cerca3 <- igraph::closeness(
+  perganet_clean,
+  mode = "out",
+  weights = igraph::E(perganet_clean)$weights,
+  normalized = TRUE
+)
+summary(cent_cerca3)
+
+```
+
+```{r}
+dist_mediaout <- 1 / cent_cerca3
+summary(dist_mediaout)
+```
+
+```{r}
+resumen_in <- summary(dist_mediain)
+resumen_out <- summary(dist_mediaout)
+
+tabla_closeness <- rbind(
+  IN = resumen_in,
+  OUT = resumen_out
+)
+
+```
+
+```{r}
+tabla_closeness
+
+```
+
+```{r}
+hist(
+  dist_mediain,
+  breaks = 30,
+  main = "Distribución de centralidad de cercanía",
+  xlab = "Centralidad de cercanía",
+  ylab = "Cantidad de nodos",
+  col = "steelblue"
+)
+```
+
+```{r}
+hist(
+  dist_mediaout,
+  breaks = 30,
+  main = "Distribución de centralidad de cercanía",
+  xlab = "Centralidad de cercanía",
+  ylab = "Cantidad de nodos",
+  col = "steelblue"
+)
+```
+
+```{r}
+hist(
+  dist_mediall,
+  breaks = 30,
+  main = "Distribución de centralidad de cercanía",
+  xlab = "Centralidad de cercanía",
+  ylab = "Cantidad de nodos",
+  col = "steelblue"
+)
+```
+
+En términos generales, la red presenta una accesibilidad direccional bastante simétrica: las distancias medias de llegada y salida son muy similares, pero con una gran diferencia en los extremos, puesto que el mínimo de llegadas es apenas de 23,77 m, mientras que el mínimo de `salida`es 2.980 m.
+
+La mediana está alrededor 3.950 metros, tanto en la llegada como la salida, de distancia promedio al resto La red , en promedio, esta equilibrada en accesibilidad en ambos sentidos.El máximo es de 8.810m, coincide casi exactamente en IN y OUT. Probablemente sea el mismo nodo (o un par de nodos simétricos) en el borde de la red, mal conectado en ambos sentidos.
+
+#### *Centralidad de Intermediación de Nodos - PRIMAL*
+
+```{r}
+cent_interpri2 <- igraph::betweenness(
+  perganet_clean,
+  directed = TRUE,
+  weights = igraph::E(perganet_clean)$weights
+  )
+summary(cent_interpri2)
+```
+
+```{r}
+cent_interpri <- igraph::betweenness(
+  perganet_clean,
+  directed = TRUE,
+  weights = igraph::E(perganet_clean)$weights,
+  normalized = TRUE
+)
+summary(cent_interpri)
+
+```
+
+Tenemos un maximo de casi 0.152, es decir que ni siquiera el nodo mas transitado llega a participar como intermediario del 16% de los caminimos minimos . No obstante, con una mediana del 0.64% (0.006432) podemos afirmar que el nodo tipico intermedia en menos del 1% de las rutas; no obstante, observamos cierta concetración moderada -es decir que encontramos nodos de distinta relevancia, pero no se producen cuellos de botella- dado que el nodo con mayor centralidad (0.152) intermedia 24 cveces mas que el mediano. Por otro lado, el 75% de los nodos (Q3) intermedia en menos del 1.75% de los caminos más cortos. Solo el 25% restante supera ese umbral.
+
+```{r}
+hist(
+  cent_interpri,
+  breaks = 30,
+  main = "Distribución de centralidad de intermediación",
+  xlab = "Intermediación normalizada",
+  ylab = "Cantidad de nodos",
+  col = "steelblue"
+)
+```
+
+Como podemos observar en el histograma, la distribución es asimétrica con una cola hacia la derecha; es decir una mayoría de nodos con valores cercanos a cero y un subconjunto reducido que concentra buena parte de la intermediación, pero sin un punto crítico que monopolice las rutas.
+
+```{r}
+nodos_interpri <- perganet_clean |>
+  activate("nodes") |>
+  st_as_sf() |>
+  mutate(cent_inter = cent_interpri)
+
+mapview(
+  nodos_interpri,
+  zcol = "cent_inter"
+)
+```
+
+```{r}
+nodos_interpri <- perganet_clean |>
+  activate("nodes") |>
+  st_as_sf() |>
+  mutate(cent_inter = cent_interpri)
+
+mapview(
+  nodos_interpri,
+  zcol = "cent_inter"
+)
+```
+
+#### *Centralidad de intermediación de Aristas*
+
+```{r Normalizada}
+cent_arist <- igraph::edge_betweenness(
+  perganet_clean,
+  directed = TRUE,
+  weights = igraph::E(perganet_clean)$weights
+)
+summary(cent_arist)
+
+```
+
+```{r}
+calles_ebtw <- perganet_clean |>
+  activate("edges") |>
+  mutate(cent_inter = cent_arist) |>
+  st_as_sf()
+
+
+ggplot() +
+  geom_sf(
+    data = calles_ebtw,
+    aes(color = cent_inter),
+    linewidth = 0.5
+  ) +
+  scale_color_viridis_c(
+    option = "inferno",
+    name = "Intermediación"
+  ) +
+  labs(
+    title = "Centralidad de intermediación de aristas",
+    subtitle = "Red vial de Pergamino",
+    x = NULL,
+    y = NULL,
+    caption = "Fuente: elaboración propia con datos de OpenStreetMap"
+  ) +
+  theme_minimal()
+
+# ggsave(
+#    filename = "mapa_centarist2.png", 
+#    width = 8,       # Ancho en pulgadas
+#    height = 6,      # Alto en pulgadas
+#    dpi = 300        # Resolución (300 dpi es estándar de calidad para impresión/papers)
+#  )
+```
+
+```{r}
+hist(
+  cent_arist,
+  breaks = 30,
+  main = "Distribución de intermediación de aristas",
+  xlab = "Intermediación absoluta",
+  ylab = "Cantidad de aristas",
+  col = "steelblue"
+)
+```
+
+Como el grafico evidencia, tenemos una distribuición asimetrica de la intermediación; si bien una proporción importante de las aristas tiene un bajo grado de participación en los caminos mínimos, por otro lado encontramos un pequeño sub-conjunto que concentra valores mucho bastante elevados, reflejados en la cola hacia la derecha del histograma.
+
+Examinemos ahora cuales son las aristas que concentran el mayor grado de intermediación
+
+```{r}
+
+top5_aristas <- calles_ebtw |>
+  arrange(desc(cent_inter)) |>
+  slice_head(n = 20)
+
+top5_aristas |>
+  st_drop_geometry() |>
+  select(osm_id, name, highway, oneway, cent_inter)
+```
+
+Los distintos tramos del tramo urbano de la Ruta 188 (Avenidas Venini Norte, Sur, Dr. Aquileio Buccar), funcionan como ruta integradora y corredor estructurante, seguida por Boulevard Rocha.
+
+```{r}
+calles_ebtw |>
+  filter(grepl("\\bPuente\\b", name, ignore.case = TRUE)) |>
+  arrange(desc(cent_inter)) |>
+  st_drop_geometry() |>
+  select(osm_id, name, highway, oneway, cent_inter)
+```
+
+Agrupamos las distintas aristas de los puentes
+
+```{r}
+puentes_top <- calles_ebtw |>
+  filter(grepl("\\bPuente\\b", name, ignore.case = TRUE)) |>
+  arrange(desc(cent_inter)) |>
+  select(osm_id, name, highway, oneway, cent_inter)
+
+puentes_resumen <- puentes_top |>
+  st_drop_geometry() |>
+  group_by(name) |>
+  summarise(
+    intermediacion_media = mean(cent_inter),
+    intermediacion_max = max(cent_inter),
+    cantidad_aristas = n()
+  ) |>
+  arrange(desc(intermediacion_media))
+
+  
+```
+
+| Puente            | Intermediación media | Aristas |
+|-------------------|----------------------|---------|
+| Bucar             | 1.217.653            | 4       |
+| Rocha             | 954.563,5            | 4       |
+| Merced            | 671.977,5            | 2       |
+| Colón             | 592.738,5            | 2       |
+| Florencio Sánchez | 470.196,5            | 4       |
+| Bicentenario      | 227.927              | 4       |
+
+```{r}
+
+ggplot() +
+  geom_sf(
+    data = calles_ebtw |> select(geometry),
+    color = "grey80",
+    linewidth = 0.3
+  ) +
+  geom_sf(
+    data = top5_aristas,
+    color = "red",
+    linewidth = 1.2
+  ) +
+  labs(
+    title = "Cinco aristas con mayor intermediación",
+    subtitle = "Red vial de Pergamino",
+    caption = "Fuente: elaboración propia con datos de OpenStreetMap"
+  ) +
+  theme_minimal()
+
+```
+
+Vamos a generar la grilla para el tercer nivel
+
+```{r Grilla}
+area_estudio <- st_as_sfc(st_bbox(perganet_clean)) |>
+  st_buffer(500)
+
+grilla_hex_geom <- sf::st_make_grid(
+  area_estudio,
+  cellsize = 500,
+  square = FALSE
+)
+
+
+grilla_hex <- sf::st_sf(
+  zona_id = seq_along(grilla_hex_geom),
+  geometry = grilla_hex_geom
+)
+
+mapview(grilla_hex, map.types = "OpenStreetMap")
+```
+
+```{r Join espacial}
+nodos_grillagrad <- st_join(
+  nodos_degree,
+  grilla_hex,
+  join = st_within
+)
+
+
+```
+
+```{r Verificacion}
+cat("Nodos sin zona asignada:",
+    sum(is.na(nodos_grillagrad$zona_id)), "\n")
+
+cat("Zonas con al menos un nodo:",
+    dplyr::n_distinct(nodos_grillagrad$zona_id, na.rm = TRUE), "\n")
+
+stopifnot(nrow(nodos_grillagrad) == igraph::gorder(perganet_clean))
+```
+
+```{r}
+
+clasificar_rojos <- function(valores, n_clases = 5) {
+  
+  logv <- log10(valores + 1)
+  
+  cortes <- unique(
+    quantile(
+      logv,
+      probs = seq(0, 1, length.out = n_clases + 1),
+      na.rm = TRUE
+    )
+  )
+  
+  k <- length(cortes) - 1
+  
+  list(
+    clase = cut(logv, breaks = cortes, include.lowest = TRUE),
+    
+    paleta = colorRampPalette(
+      c("#FEE5D9", "#FCAE91", "#FB6A4A",
+        "#DE2D26", "#A50F15", "#67000D")
+    )(k),
+    
+    etiquetas = paste0(
+      format(round(10^cortes[-length(cortes)] - 1), big.mark = "."),
+      " – ",
+      format(round(10^cortes[-1] - 1), big.mark = ".")
+    )
+  )
+}
+```
+
+```{r Contraccion}
+red_zonas <- perganet_clean |>
+  activate("nodes") |>
+  mutate(zona_id = nodos_grillagrad$zona_id) #agregamos identificar de grilla por cada nodo
+
+red_contraida <- tidygraph::convert(
+  red_zonas,
+  to_spatial_contracted,
+  zona_id,
+  simplify = TRUE
+)
+```
+
+```{r Inspeccion}
+# CORRECCIÓN: si la contracción devuelve una lista de estados modificados en lugar de un grafo,
+# se toma el primer estado. Luego se verifica que el objeto sea un grafo antes de medirlo.
+
+cat("Clase de red_contraida:", paste(class(red_contraida), collapse = ", "), "\n")
+if (is.list(red_contraida) && !inherits(red_contraida, "tbl_graph")) {
+  red_contraida <- red_contraida[[1]]
+}
+stopifnot(inherits(red_contraida, "tbl_graph"))
+
+cat("Red contraída por zonas — orden:", igraph::gorder(red_contraida),
+    "| tamaño:", igraph::gsize(red_contraida), "\n")
+```
+
+```{r}
+nodos_contraidos_sf <- red_contraida |>
+  activate("nodes") |>
+  st_as_sf()
+
+aristas_contraidas_sf <- red_contraida |>
+  activate("edges") |>
+  st_as_sf()
+
+names(nodos_contraidos_sf)
+names(aristas_contraidas_sf)
+
+st_geometry_type(nodos_contraidos_sf) |> table()
+st_geometry_type(aristas_contraidas_sf) |> table()
+```
+
+```{r}
+mapa_contraccion <-  ggplot() +
+  geom_sf(data = perganet_clean |> activate("edges") |> st_as_sf(), color = "grey90", linewidth = 0.15) +
+  geom_sf(data = aristas_contraidas_sf, color = "darkorange", linewidth = 0.8, alpha = 0.7) +
+  geom_sf(data = nodos_contraidos_sf, color = "darkred", size = 1.5) +
+  labs(title = "Red contraída por zonas (grilla hexagonal ~500 m)",
+       subtitle = "Naranja: conexiones agregadas entre zonas") +
+  theme_minimal()
+
+print(mapa_contraccion)
+ggsave("figura_ejercicio3_contraccion_espacial.png", mapa_contraccion,
+       width = 8, height = 7, dpi = 200)
+
+#Preguntar a Hernan si realmetne son nodos zonales lo que hizo en la contracción
+```
+
+```{r}
+red_contraida <- red_contraida |>
+  activate("nodes") |>
+  mutate(
+    betweenness_contraida = tidygraph::centrality_betweenness()
+    )
+
+# Extraer nodos y aristas
+nodos_contraidos_sf <- red_contraida |>
+  activate("nodes") |>
+  st_as_sf()
+
+aristas_contraidas_sf <- red_contraida |>
+  activate("edges") |>
+  st_as_sf()
+
+```
+
+```{r}
+# Clasificar la intermediación por cuantiles
+esc_contraida <- clasificar_rojos(
+  nodos_contraidos_sf$betweenness_contraida
+)
+
+nodos_contraidos_sf$clase <- esc_contraida$clase
+
+# Construir mapa
+mapa_contraccion <- ggplot() +
+  geom_sf(
+    data = perganet_clean |> activate("edges") |> st_as_sf(),
+    color = "grey90",
+    linewidth = 0.15
+  ) +
+  geom_sf(
+    data = aristas_contraidas_sf,
+    color = "grey60",
+    linewidth = 0.6,
+    alpha = 0.6
+  ) +
+  geom_sf(
+    data = nodos_contraidos_sf,
+    aes(color = clase),
+    size = 2
+  ) +
+  scale_color_manual(
+    values = esc_contraida$paleta,
+    labels = esc_contraida$etiquetas,
+    name = "Intermediación\n(zona contraída, cuantiles)",
+    drop = FALSE
+  ) +
+  labs(
+    title = "Red contraída por zonas (grilla hexagonal ~500 m)",
+    subtitle = "Cada punto es una zona, coloreado por su intermediación"
+  ) +
+  theme_minimal()
+
+print(mapa_contraccion)
+
+ggsave(
+  "figura_ejercicio3_contraccion_espacial.png",
+  mapa_contraccion,
+  width = 8,
+  height = 7,
+  dpi = 200
+)
+```
+
+Observamos una concentración de intermediación elevada en el sector central de Pergamino y en algunos corredores que conectan el núcleo urbano con sectores periféricos, importante en un caso de necesaria evacuación por inundación.
+
+A continuación empezamos a construir la simulacion en la cual quitaremos las aristas de los puentes. En primer lugar rotulamos con un ID
+
+```{r}
+puentes_top <- puentes_top |>
+  mutate(
+    puente_id = case_when(
+      name == "Puente Bucar" ~ 1,
+      name == "Puente Rocha" ~ 2,
+      name == "Puente Merced" ~ 3,
+      name == "Puente Colón" ~ 4,
+      name == "Puente Florencio Sánchez" ~ 5,
+      name == "Puente del Bicentenario" ~ 6
+    )
+  )
+```
+
+Aca comienza el filtrado por ID
+
+Puente Bucar
+
+```{r Filtrado puente Bucar}
+ids_bucar <- puentes_top |>
+  filter(puente_id == 1) |>
+  pull(osm_id) |>
+  unique()
+
+red_sin_bucar <- perganet_clean |>
+  activate("edges") |>
+  filter(!osm_id %in% ids_bucar)
+
+igraph::gsize(perganet_clean)
+igraph::gsize(red_sin_bucar)
+```
+
+```{r}
+eficiencia_sin_bucar <- igraph::global_efficiency(
+  red_sin_bucar,
+  weights = igraph::E(red_sin_bucar)$weight,
+  directed = TRUE
+)
+
+eficiencia_sin_bucar
+```
+
+```{r}
+variacion_bucar <- (
+  (0.0003984361 - eficiencia_sin_bucar) /
+    0.0003984361
+) * 100
+
+variacion_bucar
+```
+
+```{r}
+distancia_base <- igraph::mean_distance(
+  perganet_clean,
+  directed = TRUE,
+  weights = igraph::E(perganet_clean)$weight,
+  unconnected = TRUE
+)
+
+distancia_base
+```
+
+```{r}
+distancia_sin_bucar <- igraph::mean_distance(
+  red_sin_bucar,
+  directed = TRUE,
+  weights = igraph::E(red_sin_bucar)$weight,
+  unconnected = TRUE
+)
+
+distancia_sin_bucar
+```
+
+```{r}
+variacion_distancia_bucar <- (
+  (distancia_sin_bucar - distancia_base) /
+    distancia_base
+) * 100
+
+variacion_distancia_bucar
+```
+
+```{r}
+componentes_bucar <- igraph::components(
+  red_sin_bucar,
+  mode = "weak"
+)
+
+componentes_bucar$no
+```
+
+```{r}
+table(componentes_bucar$csize)
+```
+
+|                            |        |
+|----------------------------|--------|
+| Caída de eficiencia global | 0,73 % |
+| Aumento de distancia media | 1,04 % |
+| Componentes débiles        | 2      |
+| Nodos aislados             | 1      |
+
+La red pierde una conexión y deja un nodo aislado, pero no divide la trama vial en dos sectores urbanos importantes; por otro lado, observamos que aunque Buccar tenuna un grado de intermediacion elevado, su interrupcion individual no genera un deterioro grande en la eficiencia global, del mismo modo la longitud media entre caminos minimos aumenta un poco mas del 1%.
+
+```{r}
+ids_rocha <- puentes_top |>
+  filter(puente_id == 2) |>
+  pull(osm_id) |>
+  unique()
+
+red_sin_rocha <- perganet_clean |>
+  activate("edges") |>
+  filter(!osm_id %in% ids_rocha)
+```
+
+```{r}
+igraph::gsize(perganet_clean)
+igraph::gsize(red_sin_rocha)
+```
+
+```{r}
+eficiencia_sin_rocha <- igraph::global_efficiency(
+  red_sin_rocha,
+  weights = igraph::E(red_sin_rocha)$weight,
+  directed = TRUE
+)
+
+eficiencia_sin_rocha
+```
+
+```{r}
+variacion_rocha <- (
+  (0.0003984361 - eficiencia_sin_rocha) /
+    0.0003984361
+) * 100
+
+variacion_rocha
+```
+
+```{r}
+distancia_sin_rocha <- igraph::mean_distance(
+  red_sin_rocha,
+  directed = TRUE,
+  weights = igraph::E(red_sin_rocha)$weight,
+  unconnected = TRUE
+)
+
+distancia_sin_rocha
+```
+
+```{r}
+variacion_distancia_rocha <- (
+  (distancia_sin_rocha - 4165.522) /
+    4165.522
+) * 100
+
+variacion_distancia_rocha
+```
+
+```{r}
+
+componentes_rocha <- igraph::components(
+  red_sin_rocha,
+  mode = "weak"
+)
+
+componentes_rocha$no
+table(componentes_rocha$csize)
+```
+
+\|
+
+|                     |              |              |
+|---------------------|--------------|--------------|
+| Eficiencia global   | 0,0003955269 | 0,0003956575 |
+| Caída de eficiencia | 0,7302 %     | 0,6974 %     |
+
+La interrupción de Bucar produce una caída de eficiencia ligeramente mayor que la de Rocha, aproximadamente **0,033 puntos** . Ambos puentes tienen una intermediación elevada, pero su impacto sobre la eficiencia global es similar.
+
+```{r}
+ids_bucar_rocha <- puentes_top |>
+  filter(puente_id %in% c(1, 2)) |>
+  pull(osm_id) |>
+  unique()
+```
+
+```{r}
+red_sin_bucar_rocha <- perganet_clean |>
+  activate("edges") |>
+  filter(!osm_id %in% ids_bucar_rocha)
+
+igraph::gsize(perganet_clean)
+igraph::gsize(red_sin_bucar_rocha)
+```
+
+```{r}
+eficiencia_sin_ambos <- igraph::global_efficiency(
+  red_sin_bucar_rocha,
+  weights = igraph::E(red_sin_bucar_rocha)$weight,
+  directed = TRUE
+)
+
+eficiencia_sin_ambos
+```
+
+```{r}
+variacion_bucar_rocha <- (
+  (0.0003984361 - eficiencia_sin_ambos) /
+    0.0003984361
+) * 100
+
+variacion_bucar_rocha
+```
+
+La interrupción conjunta reduce la eficiencia global un **1,864 %**. El efecto conjunto es mayor que la suma de las caídas individuales (1,4275 %). Esto sugiere un efecto adicional al interrumpir ambos puentes simultáneamente.
+
+```{r}
+distancia_sin_ambos <- igraph::mean_distance(
+  red_sin_bucar_rocha,
+  directed = TRUE,
+  weights = igraph::E(red_sin_bucar_rocha)$weight,
+  unconnected = TRUE
+)
+
+distancia_sin_ambos
+```
+
+```{r}
+variacion_distancia_ambos <- (
+  (4292.641 - 4165.522) / 4165.522
+) * 100
+
+variacion_distancia_ambos
+```
+
+El escenario conjunto muestra un aumento de distancia superior al de cualquiera de las interrupciones individuales. Además, supera la suma de ambos aumentos individuales (1,9916 %).
+
+```{r}
+
+componentes_ambos <- igraph::components(
+  red_sin_bucar_rocha,
+  mode = "weak"
+)
+
+componentes_ambos$no
+table(componentes_ambos$csize)
+
+```
+
+```{r}
+ids_merced <- puentes_top |>
+  filter(puente_id == 3) |>
+  pull(osm_id) |>
+  unique()
+
+red_sin_merced <- perganet_clean |>
+  activate("edges") |>
+  filter(!osm_id %in% ids_merced)
+igraph::gsize(perganet_clean)
+igraph::gsize(red_sin_merced)
+
+```
+
+```{r}
+eficiencia_sin_merced <- igraph::global_efficiency(
+  red_sin_merced,
+  weights = igraph::E(red_sin_merced)$weight,
+  directed = TRUE
+)
+
+eficiencia_sin_merced
+
+
+
+
+```
+
+```{r}
+variacion_merced <- (
+  (0.0003984361 - eficiencia_sin_merced) /
+    0.0003984361
+) * 100
+
+variacion_merced
+```
+
+```{r}
+distancia_sin_merced <- igraph::mean_distance(
+  red_sin_merced,
+  directed = TRUE,
+  weights = igraph::E(red_sin_merced)$weight,
+  unconnected = TRUE
+)
+
+distancia_sin_merced
+```
+
+```{r}
+variacion_distancia_merced <- (
+  (distancia_sin_merced - 4165.522) /
+    4165.522
+) * 100
+
+variacion_distancia_merced
+```
+
+```{r}
+componentes_merced <- igraph::components(
+  red_sin_merced,
+  mode = "weak"
+)
+
+componentes_merced$no
+table(componentes_merced$csize)
+
+```
+
+```{r}
+ids_tres_puentes <- puentes_top |>
+  filter(puente_id %in% c(1, 2, 3)) |>
+  pull(osm_id) |>
+  unique()
+red_sin_tres <- perganet_clean |>
+  activate("edges") |>
+  filter(!osm_id %in% ids_tres_puentes)
+igraph::gsize(perganet_clean)
+igraph::gsize(red_sin_tres)
+```
+
+```{r}
+eficiencia_sin_tres <- igraph::global_efficiency(
+  red_sin_tres,
+  weights = igraph::E(red_sin_tres)$weight,
+  directed = TRUE
+)
+
+eficiencia_sin_tres
+```
+
+```{r}
+variacion_eficiencia_tres <- (
+  (0.0003984361 -eficiencia_sin_tres) /
+    0.0003984361
+) * 100
+
+variacion_eficiencia_tres
+```
+
+```{r}
+distancia_sin_tres <- igraph::mean_distance(
+  red_sin_tres,
+  directed = TRUE,
+  weights = igraph::E(red_sin_tres)$weight,
+  unconnected = TRUE
+)
+
+distancia_sin_tres
+```
+
+```{r}
+  variacion_distancia_tres <- (
+    (distancia_sin_tres - 4165.522) /
+      4165.522
+  ) * 100
+  
+  variacion_distancia_tres
+```
+
+Las interrupciones dependen también de cómo se combinan las posiciones estructurales de los puentes. Cae la eficiencia en un 2,79 %. y se incrementa la distancia media en un 4,95 %.
+
+|                            |        |        |
+|----------------------------|--------|--------|
+| Sin Bucar                  | 0,7302 | 1,0365 |
+| Sin Rocha                  | 0,6974 | 0,9551 |
+| Sin Merced                 | 0,3196 | 0,4297 |
+| Sin Bucar + Rocha          | 1,8640 | 3,0520 |
+| Sin Bucar + Rocha + Merced | 2,7914 | 4,9935 |
+
+#### *Autocorrelación Espacial: LISA*
+
+```{r Preparacion}
+ 
+#cargamos mapa radiocensales
+
+perga_mapa <- read_csv("data/raw/indipergamino.csv")
+
+
+perga_radio <- perga_mapa |>
+  select(
+    codigo_radio = `Código de radio`,
+    WKT = `Geometría en WKT`
+    ) |> 
+  st_as_sf(wkt = "WKT", crs = 4326) |>
+  st_make_valid() |>
+  st_transform(5347)
+
+  
+
+plot(perga_radio)
+perga_index <- read_csv("data/raw/perga_index.csv")
+perga_index <- perga_index |> 
+  clean_names()   # limpia nombres de columnas
+
+perga_radioind <- perga_radio |>  
+  left_join(perga_index, by = c("codigo_radio" =
+                                  "codigo_de_radio_1")
+            ) |> 
+  select(
+    codigo_radio, 
+    NBI, 
+    poblacion_total, 
+    total_de_hogares, 
+    segmento_socioeconomico_del_radio,
+    hogares_con_desague_a_hoyo_o_pozo_ciego_sin_camara,
+    hogares_con_deficit_en_la_calidad_de_la_construccion,
+    cantidad_de_habitantes_por_km2,
+    personas_con_secundario_completo,
+    personas_sin_secundario_completo
+    )
+
+sum(is.na(perga_radioind$poblacion_total))
+
+
+```
+
+```{r}
+# Nivel de significancia: se rechaza la hipótesis nula si p < alfa.
+
+alfa <- 0.05
+
+#Matriz de vecinos por contigüidad "reina": dos departamentos son vecinos si
+# comparten al menos un punto de borde (lado o vértice).
+# Matriz de vecinos por contigüidad reina
+
+perga_reina <- spdep::poly2nb(
+  perga_radioind,
+  queen = TRUE
+)
+
+# # Matriz de pesos espaciales: estandarización "W" (cada fila suma 1), de modo que
+# el rezago de un departamento es el promedio de sus vecinos.
+# zero.policy = TRUE permite que las unidades sin vecinos (islas) no generen error.
+
+pesos_reina <- spdep::nb2listw(
+  perga_reina,
+  style = "W",
+  zero.policy = TRUE
+)
+
+```
+
+```{r Moran / LISA}
+
+#Variable de interes
+
+NBI <- perga_radioind$NBI
+class(perga_radio$NBI)
+
+lisa <- localmoran(
+  NBI,
+  pesos_reina,
+  zero.policy = TRUE
+)
+head(lisa)
+
+#Ii	Valor observado del Moran local para ese radio.
+#E.Ii	Valor esperado del estadístico bajo la hipótesis nula.
+```
+
+Es el indicador de asociación espacial local. Nos permite evaluar si el valor de NBI de un radio se relaciona con los valores de NBI de sus vecinos.
+
+- Un `Ii` positivo sugiere asociación entre valores similares.
+
+- Un `Ii` negativo sugiere asociación entre valores diferentes.
+
+`Pr(z != E(Ii))`**.**
+
+Es el p-valor del Moran local. Nos permite evaluar si la asociación espacial observada para cada radio es estadísticamente significativa.
+
+- `Var.Ii`: varianza de Ii bajo esa hipótesis.
+
+Permite calcular el estadístico Z, que luego se utiliza para evaluar la significancia estadística del Moran local.
+
+```{r}
+perga_radioind$lisa_Ii <- lisa[, "Ii"]
+perga_radioind$lisa_p <- lisa[, "Pr(z != E(Ii))"]  
+z_var <- as.numeric(scale(NBI))
+
+# - scale(densidad) estandariza los valores de NBI.
+# - as.numeric() convierte el resultado en un vector numérico.
+# ¿Para qué estandarizamos? Para expresar cada radio en relación con la media de todos los radios:
+#   - z_var > 0: NBI por encima de la media.
+# - z_var < 0: NBI por debajo de la media.
+# - z_var = 0: NBI igual a la media.
+# En nuestro caso, densidad se reemplaza por NBI.
+
+z_lag <- as.numeric(scale(
+  spdep::lag.listw(pesos_reina, NBI, zero.policy = TRUE)
+))
+
+head(z_lag)
+
+perga_radioind$cuadrante <- case_when(
+  z_var > 0 & z_lag > 0 ~ "Alto-Alto",
+  z_var < 0 & z_lag < 0 ~ "Bajo-Bajo",
+  z_var > 0 & z_lag < 0 ~ "Alto-Bajo",
+  z_var < 0 & z_lag > 0 ~ "Bajo-Alto",
+  TRUE ~ NA_character_
+)
+
+table(perga_radioind$cuadrante, useNA = "ifany")
+```
+
+Al estandarizar, expresamos cuánto se aleja cada radio de esa media, en unidades de desviación estándar.
+
+```{r}
+perga_radioind$cluster_lisa <- ifelse(
+  perga_radioind$lisa_p < alfa,
+  perga_radioind$cuadrante,
+  "No significativo"
+)
+table(perga_radioind$cluster_lisa)
+```
+
+```{r}
+# Paleta de colores del mapa de clusters: rojo = Alto-Alto, azul = Bajo-Bajo,
+# rosa = Alto-Bajo, celeste = Bajo-Alto, gris = no significativo.
+colores_cluster <- c(
+  "Alto-Alto" = "#d7191c",
+  "Bajo-Bajo" = "#2c7bb6",
+  "Alto-Bajo" = "#f4b6b6",
+  "Bajo-Alto" = "#b9e0f0",
+  "No significativo" = "grey85"
+)
+
+mapa_lisa <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_lisa), color = NA) +
+  scale_fill_manual(
+    values = colores_cluster,
+    name = "Cluster LISA\n(NBI)"
+  ) +
+  labs(
+    title = "Clusters LISA del NBI sin corregir (p < 0.05)"
+  ) +
+  theme_minimal()
+print(mapa_lisa)
+```
+
+```{r}
+summary(perga_radioind$hogares_con_desague_a_hoyo_o_pozo_ciego_sin_camara)
+```
+
+```{r}
+  summary(perga_radioind$total_de_hogares)
+```
+
+```{r}
+perga_radioind <- perga_radioind |>
+  mutate(
+    prop_desague_deficitario =
+      hogares_con_desague_a_hoyo_o_pozo_ciego_sin_camara /
+      total_de_hogares
+  )
+
+desague <- perga_radioind$prop_desague_deficitario
+class(desague)
+
+
+```
+
+```{r}
+
+lisa_desague <- localmoran(
+  desague,
+  pesos_reina,
+  zero.policy = TRUE
+)
+
+head(lisa_desague)
+```
+
+```{r}
+perga_radioind$lisa_Ii_desague <- lisa_desague[, "Ii"]
+
+perga_radioind$lisa_p_desague <- lisa_desague[, "Pr(z != E(Ii))"]
+
+summary(perga_radioind$lisa_p_desague)
+```
+
+```{r}
+#Estandarizamos
+z_desague <- as.numeric(scale(desague))
+summary(z_desague)
+```
+
+```{r}
+#Rezago
+z_lag_desague <- as.numeric(scale(
+  spdep::lag.listw(
+    pesos_reina,
+    desague,
+    zero.policy = TRUE
+  )
+))
+
+summary(z_lag_desague)
+```
+
+```{r}
+perga_radioind$cuadrante_desague <- dplyr::case_when(
+  z_desague > 0 & z_lag_desague > 0 ~ "Alto-Alto",
+  z_desague < 0 & z_lag_desague < 0 ~ "Bajo-Bajo",
+  z_desague > 0 & z_lag_desague < 0 ~ "Alto-Bajo",
+  z_desague < 0 & z_lag_desague > 0 ~ "Bajo-Alto",
+  TRUE ~ NA_character_
+)
+
+table(perga_radioind$cuadrante_desague, useNA = "ifany")
+```
+
+```{r}
+perga_radioind$cluster_lisa_desague <- ifelse(
+  perga_radioind$lisa_p_desague < alfa,
+  perga_radioind$cuadrante_desague,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_lisa_desague)
+```
+
+```{r}
+mapa_lisa_desague <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_lisa_desague), color = NA) +
+  scale_fill_manual(
+    values = colores_cluster,
+    name = "Cluster LISA\n(Déficit de desagüe)"
+  ) +
+  labs(
+    title = "LISA del déficit de desagüe (p < 0.05)"
+  ) +
+  theme_minimal()
+
+mapa_lisa_desague
+
+```
+
+El déficit de desagüe se presenta como una problemática estructural de infraestructura territorial.En este sentido, se observa una autocorrelación espacial global considerablemente mayor que en las otras variables, y una distribución de clusters Alto-Alto que abarca amplios sectores del partido. Esto sugiere que las carencias de saneamiento no constituyen únicamente situaciones asociadas a la pobreza, sino algo de mayor alcance.
+
+Ultima variable para la Autocorrelacion espacial: Poblacion total
+
+```{r}
+summary(perga_radioind$poblacion_total)
+```
+
+```{r}
+hist(
+  na.omit(perga_radioind$poblacion_total),
+  breaks = 30,
+  main = "Distribución poblacional por radios",
+  xlab = "Poblacion",
+  ylab = "Cant. Radios"
+)
+```
+
+```{r}
+  pob_tot <- perga_radioind$poblacion_total
+  class(perga_radioind$poblacion_total)
+  
+  lisa_pob <- localmoran(
+    pob_tot,
+    pesos_reina,
+    zero.policy = TRUE
+  )
+  head(lisa_pob)
+```
+
+```{r}
+perga_radioind$lisa_Ii_pob <- lisa_pob[, "Ii"]
+
+perga_radioind$lisa_p_pob <- lisa_pob[, "Pr(z != E(Ii))"]
+
+summary(perga_radioind$lisa_p_pob)
+```
+
+```{r}
+#Estandarizamos
+z_pob <- as.numeric(scale(pob_tot))
+
+#Rezago 
+z_lag_pob <- as.numeric(scale(
+  spdep::lag.listw(
+    pesos_reina,
+    pob_tot,
+    zero.policy = TRUE
+  )
+))
+
+perga_radioind$cuadrante_pob <- case_when(
+  z_pob > 0 & z_lag_pob > 0 ~ "Alto-Alto",
+  z_pob < 0 & z_lag_pob < 0 ~ "Bajo-Bajo",
+  z_pob > 0 & z_lag_pob < 0 ~ "Alto-Bajo",
+  z_pob < 0 & z_lag_pob > 0 ~ "Bajo-Alto",
+  TRUE ~ NA_character_
+)
+
+table(perga_radioind$cuadrante_pob, useNA = "ifany")
+
+```
+
+```{r}
+perga_radioind$cluster_lisa_pob <- ifelse(
+  perga_radioind$lisa_p_pob < alfa,
+  perga_radioind$cuadrante_pob,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_lisa_pob)
+```
+
+```{r}
+mapa_lisa_pob <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_lisa_pob), color = NA) +
+  scale_fill_manual(
+    values = colores_cluster,
+    name = "Cluster LISA\n(Población total)"
+  ) +
+  labs(
+    title = "Clusters LISA de población total (p < 0.05)"
+  ) +
+  theme_minimal()
+print(mapa_lisa_pob)
+
+```
+
+```{r}
+perga_radioind <- perga_radioind |>
+  mutate(
+    prop_nbi = NBI / total_de_hogares
+  )
+
+summary(perga_radioind$prop_nbi)
+```
+
+```{r}
+# 1. Variable
+nbi_prop <- perga_radioind$prop_nbi
+
+# 2. Moran local
+lisa_nbi_prop <- localmoran(
+  nbi_prop,
+  pesos_reina,
+  zero.policy = TRUE
+)
+
+# 3. Guardar resultados
+perga_radioind$lisa_Ii_nbi_prop <- lisa_nbi_prop[, "Ii"]
+
+perga_radioind$lisa_p_nbi_prop <- lisa_nbi_prop[, "Pr(z != E(Ii))"]
+
+# 4. Estandarizar variable propia
+z_nbi_prop <- as.numeric(scale(nbi_prop))
+
+# 5. Calcular rezago espacial estandarizado
+z_lag_nbi_prop <- as.numeric(scale(
+  spdep::lag.listw(
+    pesos_reina,
+    nbi_prop,
+    zero.policy = TRUE
+  )
+))
+
+# 6. Clasificar cuadrantes LISA
+perga_radioind$cuadrante_nbi_prop <- dplyr::case_when(
+  z_nbi_prop > 0 & z_lag_nbi_prop > 0 ~ "Alto-Alto",
+  z_nbi_prop < 0 & z_lag_nbi_prop < 0 ~ "Bajo-Bajo",
+  z_nbi_prop > 0 & z_lag_nbi_prop < 0 ~ "Alto-Bajo",
+  z_nbi_prop < 0 & z_lag_nbi_prop > 0 ~ "Bajo-Alto",
+  TRUE ~ NA_character_
+)
+
+# 7. Clasificar clusters según significatividad
+perga_radioind$cluster_lisa_nbi_prop <- ifelse(
+  perga_radioind$lisa_p_nbi_prop < alfa,
+  perga_radioind$cuadrante_nbi_prop,
+  "No significativo"
+)
+
+# 8. Resultados
+summary(perga_radioind$lisa_p_nbi_prop)
+
+table(
+  perga_radioind$cuadrante_nbi_prop,
+  useNA = "ifany"
+)
+
+table(
+  perga_radioind$cluster_lisa_nbi_prop
+)
+
+# 9. Mapa
+  mapa_lisa_nbi_prop <- ggplot(perga_radioind) +
+    geom_sf(aes(fill = cluster_lisa_nbi_prop), color = NA) +
+    scale_fill_manual(
+      values = colores_cluster,
+      name = "Cluster LISA\n(Proporción NBI)"
+    ) +
+    labs(
+      title = "Clusters LISA de proporción de Hogares con NBI (p < 0.05)"
+    ) +
+    theme_minimal()
+  
+  mapa_lisa_nbi_prop
+```
+
+```{r}
+lisa_calidad <- localmoran(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+
+perga_radioind$lisa_Ii_calidad <- lisa_calidad[, "Ii"]
+
+perga_radioind$lisa_p_calidad <- lisa_calidad[, "Pr(z != E(Ii))"]
+
+# 1. Estandarizar variable
+z_calidad <- as.numeric(scale(perga_radioind$prop_calidad))
+
+# 2. Calcular rezago espacial
+rezago_calidad <- lag.listw(
+  pesos_reina,
+  z_calidad,
+  zero.policy = TRUE
+)
+
+# 4. Clasificar cuadrantes LISA
+perga_radioind$cluster_calidad <- case_when(
+  z_calidad >= 0 & rezago_calidad >= 0 ~ "Alto-Alto",
+  z_calidad < 0 & rezago_calidad < 0 ~ "Bajo-Bajo",
+  z_calidad >= 0 & rezago_calidad < 0 ~ "Alto-Bajo",
+  z_calidad < 0 & rezago_calidad >= 0 ~ "Bajo-Alto"
+)
+
+table(perga_radioind$cluster_calidad)
+
+
+```
+
+```{r}
+perga_radioind$cluster_calidad_sig <- ifelse(
+  perga_radioind$lisa_p_calidad < alfa,
+  perga_radioind$cluster_calidad,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_calidad_sig)
+```
+
+```{r}
+mapa_lisa_calidad <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_calidad_sig), color = NA) +
+  scale_fill_manual(
+    values = colores_cluster,
+    name = "Cluster LISA\n(Calidad constructiva)"
+  ) +
+  labs(
+    title = "Clusters LISA de proporción de hogares con déficit constructivo (p < 0.05)"
+  ) +
+  theme_minimal()
+
+mapa_lisa_calidad
+```
+
+#### *Autocorrelación Espacial: Getis Ord GI*
+
+Incorporamos la centralidad de grado y de intermediacion al dataset
+
+```{r}
+  
+vecinos_reina_self <- spdep::include.self(perga_reina)
+
+pesos_gi <- spdep::nb2listw(
+  vecinos_reina_self,
+  style = "B",
+  zero.policy = TRUE
+)  
+
+gi_nbi <- spdep::localG(
+  perga_radioind$prop_nbi,
+  pesos_gi,
+  zero.policy = TRUE
+)
+
+perga_radioind$gi_star_nbi <- as.numeric(gi_nbi)
+
+perga_radioind$cluster_gi_nbi <- dplyr::case_when(
+  perga_radioind$gi_star_nbi >= 1.96 ~ "Hot spot (p<0.05)",
+  perga_radioind$gi_star_nbi <= -1.96 ~ "Cold spot (p<0.05)",
+  TRUE ~ "No significativo"
+)
+
+
+table(perga_radioind$cluster_gi_nbi)
+```
+
+```{r}
+perga_radioind$cluster_calidad_sig <- ifelse(
+  perga_radioind$lisa_p_calidad < 0.05,
+  perga_radioind$cluster_calidad,
+  "No significativo"
+)
+
+table(perga_radioind$cluster_calidad_sig)
+```
+
+```{r}
+colores_gi <- c(
+  "Hot spot (p<0.05)" = "#d7191c",
+  "Cold spot (p<0.05)" = "#2c7bb6",
+  "No significativo" = "grey85"
+)
+
+mapa_gi_nbi <- ggplot(perga_radioind) +
+  geom_sf(aes(fill = cluster_gi_nbi), color = NA) +
+  scale_fill_manual(
+    values = colores_gi,
+    name = "Getis-Ord Gi*\n(Proporción NBI)"
+  ) +
+  labs(
+    title = "Hot spots y cold spots de proporción de NBI",
+    subtitle = "Pergamino — Censo 2022"
+  ) +
+  theme_minimal()
+
+print(mapa_gi_nbi)
+```
+
+El mapa presenta una distribución espacial heterogéneaEl cold spot se encuentra en el sector norte / noroeste del mapa, se observa un núcleo localizado de valores bajos de privación; por otro lado, en el sector centro/ centro- sur y las margenes este y oeste se presentan los hot spots. Cabe destacar que en el caso del hot spto centro guarda una correspondencia espacial con sectores que concentran mayor población, los vacíos podrían dar lugar a pensar en una transición o una mezcla de niveles socioeconómicos, pero su verificación amerita contraste con otras variables censales.
+
+#### *Autocorrelacion Espacial Global: Moran Global*
+
+Variable de Interes: Propocion de hogares con NBI por radio censal
+
+```{r preparacion: vecindad y pesos}
+perga_reina <- poly2nb(
+  perga_radioind,
+  queen = TRUE
+)
+
+pesos_reina <- nb2listw(
+  perga_reina,
+  style = "W",
+  zero.policy = TRUE
+)
+
+I_MORAN_nbi <- moran(
+  perga_radioind$prop_nbi * 100,
+  listw = pesos_reina,
+  n = length(perga_reina),
+  zero.policy = TRUE,
+  S0 = Szero(pesos_reina)
+)
+
+I_MORAN_nbi
+
+```
+
+*Tests*
+
+```{r bajo randomizacion}
+moran.test(
+  perga_radioind$prop_nbi,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = TRUE
+)
+```
+
+```{r bajo normalidad}
+moran.test(
+  perga_radioind$prop_nbi,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = FALSE
+)
+```
+
+```{rbajo Monte Carlo}
+moran.mc(
+  perga_radioind$prop_nbi,
+  listw = pesos_reina,
+  nsim = 9999,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+spdep::moran.plot(
+  perga_radioind$prop_nbi,
+  pesos_reina,
+  zero.policy = TRUE,
+  labels = FALSE,
+  xlab = "Proporción de hogares con NBI",
+  ylab = "Rezago espacial de la proporción de NBI",
+  main = "Diagrama de dispersión de Moran - NBI"
+)
+```
+
+Variable de interes: Desague deficitario
+
+```{r}
+I_MORAN_desague <- moran(
+  perga_radioind$prop_desague_deficitario * 100,
+  listw = pesos_reina,
+  n = length(perga_reina),
+  zero.policy = TRUE,
+  S0 = Szero(pesos_reina)
+)
+
+I_MORAN_desague
+```
+
+```{r}
+moran.test(
+  perga_radioind$prop_desague_deficitario,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = TRUE
+)
+```
+
+```{r}
+moran.test(
+  perga_radioind$prop_desague_deficitario,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = FALSE
+)
+```
+
+```{r}
+moran.mc(
+  perga_radioind$prop_desague_deficitario,
+  listw = pesos_reina,
+  nsim = 9999,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+spdep::moran.plot(
+  perga_radioind$prop_desague_deficitario,
+  pesos_reina,
+  zero.policy = TRUE,
+  labels = FALSE,
+  xlab = "Proporción de hogares con NBI",
+  ylab = "Rezago espacial de la proporción de NBI",
+  main = "Diagrama de dispersión de Moran - NBI"
+)
+```
+
+La evidencia es muy fuerte para rechazar la hipótesis nula de ausencia de autocorrelación espacial.
+
+Los radios con proporciones elevadas de hogares con déficit de desagüe tienden a estar próximos a otros radios con proporciones elevadas. Lo mismo ocurre con los valores bajos.
+
+Además, hay un resultado interesante para la comparación:
+
+- `prop_nbi`: Moran I = 0,1817; K = 11,89975.
+
+- `prop_desague_deficitario`: Moran I = 0,7018; K = 2,98877.
+
+El déficit de desagüe presenta un patrón de agrupamiento espacial mucho más intenso, aunque su distribución estadística sea muy distinta de la proporción de NBI.
+
+Geary
+
+```{r}
+C_GEARY_nbi <- geary(
+  perga_radioind$prop_nbi * 100,
+  listw = pesos_reina,
+  n = length(perga_reina),
+  n1 = length(perga_reina) - 1,
+  zero.policy = TRUE,
+  S0 = Szero(pesos_reina)
+)
+
+C_GEARY_nbi
+```
+
+Tests
+
+```{r Randomizado}
+geary.test(
+  perga_radioind$prop_nbi,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = TRUE,
+  alternative = "two.sided"
+)
+```
+
+```{r}
+geary.mc(
+  perga_radioind$prop_nbi,
+  listw = pesos_reina,
+  nsim = 999,
+  zero.policy = TRUE
+)
+```
+
+El resultado confirma autocorrelación espacial positiva y estadísticamente significativa para la proporción de hogares con NBI.
+
+- **Geary C:** 0,83393.
+
+- **Permutaciones:** 999.
+
+- **Rango observado:** 7.
+
+- **p-value:** 0,007.
+
+El rango 7 indica que el valor observado quedó entre los valores más bajos de la distribución de permutaciones. El p-value permite rechazar la hipótesis nula al 5%.
+
+#### ***Comparación final: Geary Monte Carlo***
+
+| Variable | Geary C | p-value | Interpretación |
+|------------------|------------------|------------------|------------------|
+| Proporción NBI | 0,83393 | 0,007 | Autocorrelación positiva significativa |
+| Proporción desagüe deficitario | 0,33733 | 0,001 | Autocorrelación positiva muy marcada |
+
+**Conclusión:** ambas variables presentan agrupamiento espacial significativo, pero el déficit de desagüe muestra una autocorrelación considerablemente más intensa.
+
+Esto coincide con los resultados de Moran global. No estamos midiendo cuánto mayor es la privación, sino cuán agrupados espacialmente están los valores similares.
+
+Con esto quedan cerradas las pruebas globales de Moran y Geary para las dos variables socioeconómicas.
+
+```{r}
+C_GEARY_desague <- geary(
+  perga_radioind$prop_desague_deficitario * 100,
+  listw = pesos_reina,
+  n = length(perga_reina),
+  n1 = length(perga_reina) - 1,
+  zero.policy = TRUE,
+  S0 = Szero(pesos_reina)
+)
+
+C_GEARY_desague
+```
+
+```{r}
+geary.test(
+  perga_radioind$prop_desague_deficitario,
+  listw = pesos_reina,
+  zero.policy = TRUE,
+  randomisation = TRUE
+)
+```
+
+1.  **Geary C = 0,3373:** está muy por debajo de 1. Indica una autocorrelación espacial positiva marcada. Los radios con proporciones elevadas de hogares con desagüe deficitario tienden a estar próximos a otros radios con valores elevados; lo mismo sucede con los valores bajos.
+
+2.  **Z = 13,494 y p-value prácticamente cero:** permiten rechazar la hipótesis nula de ausencia de autocorrelación espacial.
+
+3.  **K = 2,9888:** es prácticamente 3, valor de referencia de una distribución normal. Describe la curtosis de la variable, no la intensidad de la autocorrelación.
+
+```{r}
+geary.mc(
+  perga_radioind$prop_desague_deficitario,
+  listw = pesos_reina,
+  nsim = 999,
+  zero.policy = TRUE
+)
+```
+
+El rango observado igual a 1 indica que el Geary C observado fue el menor de los 1000 valores considerados. Es decir, se ubicó en el extremo inferior de la distribución de permutaciones, lo que respalda una autocorrelación espacial positiva.
+
+**Ya tenemos consistencia entre los tres procedimientos para desagüe:**
+
+| Prueba | Resultado | Conclusión |
+|----|----|----|
+| Geary C | 0,3373 | Autocorrelación positiva marcada |
+| Geary test analítico | Z = 13,494; p \< 2,2 × 10⁻¹⁶ | Significativo |
+| Geary Monte Carlo | p = 0,001 | Significativo |
+
+Una precisión: con 999 permutaciones, `p = 0,001` es el mínimo valor que puede reportar esta prueba. No significa que el valor p real sea exactamente 0,001.
+
+Con esto cerramos Geary para desagüe. Tenemos evidencia muy fuerte de que el déficit de desagüe no se distribuye aleatoriamente, sino que presenta agrupamientos territoriales.
+
+```{r}
+perga_radioind <- perga_radioind |>
+  mutate(prop_calidad = hogares_con_deficit_en_la_calidad_de_la_construccion / total_de_hogares)
+summary(perga_radioind$prop_calidad)
+
+```
+
+```{r}
+moran.test(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+library(ggplot2)
+
+moran_comparativo <- data.frame(
+  variable = c("NBI", "Déficit de desagüe", "Calidad construccion"),
+  moran_I = c(0.1817, 0.7018, 0.3030)
+)
+
+ggplot(moran_comparativo, aes(x = variable, y = moran_I)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = round(moran_I, 3)), vjust = -0.5) +
+  labs(
+    title = "Autocorrelación espacial global en Pergamino",
+    subtitle = "Comparación del índice de Moran",
+    x = "Variable",
+    y = "Moran I"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+geary.test(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+```{r}
+spdep::moran.plot(
+  perga_radioind$prop_calidad,
+  pesos_reina,
+  zero.policy = TRUE,
+  labels = FALSE,
+  xlab = "Proporción de hogares con NBI",
+  ylab = "Rezago espacial de la proporción de NBI",
+  main = "Diagrama de dispersión de Moran - NBI"
+)
+```
+
+#### *Regresion Espacial*
+
+##### Modelo: Mínimos Cuadrados Ordinarios - OLS
+
+Entre todas las rectas posibles, buscamos aquella que minimiza los errores al cuadrado: Queremos explicar la variación territorial del NBI mediante dos variables: Población total / Proporción de personas sin secundario completo. Todavía no incorporamos las regresiones espaciales.
+
+```{r}
+base_ols <- perga_radioind |>
+  st_drop_geometry() |>
+  select(         #Selecciono variables para la regresion
+    codigo_radio,
+    prop_nbi,
+    poblacion_total,
+    prop_sin_secundario
+  ) |>
+  tidyr::drop_na() #Elimina las filas con NA
+```
+
+```{r}
+modelo_ols <- lm( #Lm estima un modelo de regresion lineal
+  prop_nbi ~ poblacion_total + prop_sin_secundario, 
+  data = base_ols #De donde saco los datos
+) 
+#¿En qué medida la población total y la proporción de personas sin secundario completo permiten explicar las diferencias en la proporción de NBI entre los radios censales?
+```
+
+```{r}
+summary(modelo_ols)
+```
+
+**¿Qué es un residuo?**
+
+Recordemos que la regresión construye una ecuación que permite estimar el NBI de cada radio.
+
+Para cada radio tenemos dos valores:
+
+- El NBI observado: el valor que efectivamente encontramos en los datos censales.
+
+- El NBI estimado: el valor que predice nuestra ecuación.
+
+El residuo es la diferencia entre ambos
+
+| Concepto      | Valor |
+|---------------|-------|
+| NBI observado | 0.12  |
+| NBI estimado  | 0.08  |
+| Residuo       | +0.04 |
+
+**Coeficientes**
+
+El **coeficiente** mide la asociación estimada entre una variable explicativa y la dependiente, manteniendo constantes las demás variables del modelo.
+
+**A. Intercept: -0.091057**
+
+Es el valor estimado del NBI cuando población y proporción sin secundario completo valen cero.
+
+**B. Población total: 0.000025109**
+
+Este es el coeficiente de población.
+
+Su interpretación es:
+
+Manteniendo constante la proporción de personas sin secundario completo, un habitante adicional se asocia con un incremento estimado de 0.000025109 en la proporción de NBI. Parece un número muy pequeño, pero recordemos que estamos midiendo la población en personas y el NBI en una proporción de 0 a 1. Podemos multiplicarlo por 1000 para hacerlo más comprensible:
+
+Es decir, 1000 habitantes adicionales se asocian con un incremento estimado de 0.025109 en la proporción de NBI, equivalente a aproximadamente 2.51 puntos porcentuales. Siempre manteniendo constante la variable educativa.
+
+C. Proporción sin secundario completo: 0.193800418
+
+Manteniendo constante la población total, un aumento de un punto porcentual en la proporción de personas sin secundario completo se asocia con un incremento de aproximadamente 0.194 puntos porcentuales en la proporción de NBI.
+
+**3.2. Std. Error: error estándar**
+
+Como trabajamos con datos y no conocemos los verdaderos parámetros poblacionales, esa estimación tiene incertidumbre. El error estándar mide la variabilidad estimada del coeficiente. Una manera intuitiva de pensarlo:
+
+- Coeficiente: cuánto estimamos que vale la relación.
+
+- Error estándar: cuánta incertidumbre tenemos alrededor de esa estimación.
+
+En nuestro resultado:
+
+| Variable  | Coeficiente | Error estándar |
+|-----------|-------------|----------------|
+| Población | 0.000025109 | 0.000009115    |
+| Educación | 0.193800418 | 0.025781361    |
+
+Cuanto menor es el error estándar en relación con el coeficiente, mayor precisión suele tener la estimación.
+
+**t value: el estadístico t**
+
+Nos indica cuántos errores estándar separan al coeficiente estimado del valor cero. Si el coeficiente está muy cerca de cero en relación con su error estándar, el estadístico t será pequeño. Si está muy lejos de cero, el estadístico t será grande en valor absoluto.
+
+En nuestro modelo:
+
+- Población: t = 2.755. / Educación: t = 7.517.
+
+**P-Valor**
+
+El p-valor indica la probabilidad de obtener un estadístico tan extremo como el observado —o más— si la hipótesis nula fuera cierta, bajo los supuestos del modelo.
+
+En nuestro caso:
+
+| Variable  | p-valor          | Resultado           |
+|-----------|------------------|---------------------|
+| Población | 0.00639          | Significativa al 5% |
+| Educación | 0.00000000000164 | Significativa al 5% |
+
+Ambas variables son estadísticamente significativas. Esto significa que encontramos evidencia estadística contra la hipótesis de que sus respectivos coeficientes sean cero. Ya sabemos qué es un residuo: la diferencia entre el NBI observado y el NBI estimado. Ahora R nos ofrece una medida que resume la magnitud de esos residuos: el error estándar residual. Ya sabemos qué es un residuo: la diferencia entre el NBI observado y el NBI estimado, ahora R nos ofrece una medida que resume la magnitud de esos residuos: el **error estándar residual**.
+
+¿Por qué tenemos dos R²?
+
+Porque el R² convencional tiende a aumentar —o mantenerse igual— cuando agregamos variables explicativas, incluso si esas variables aportan muy poco al modelo. El R² ajustado introduce una penalización por la cantidad de variables explicativas y el tamaño de la muestra.
+
+En nuestro caso:
+
+- R²: 21.96%.
+
+- R² ajustado: 21.21%.
+
+La diferencia es pequeña. Esto indica que la corrección por cantidad de variables no modifica sustancialmente la capacidad explicativa estimada. **Una idea para recordar:** R² mide cuánto explica el modelo; R² ajustado incorpora una corrección por la complejidad del modelo.
+
+La prueba F evalúa si las variables explicativas, consideradas conjuntamente, aportan capacidad explicativa al modelo. El R² indica que las tres variables explicativas, consideradas conjuntamente, dan cuenta del 53,98 % de la variabilidad observada en `prop_nbi`. El contraste F indica que el modelo, en conjunto, es estadísticamente significativo.
+
+**Agregando espacialidad - Autocorrelacion espacial de los residuos del modelo OLS**
+
+```{r}
+moran.test(
+  residuals(modelo_ols),
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+El resultado indica que:
+
+- Los radios con residuos positivos tienden a estar próximos a radios con residuos positivos yLos radios con residuos negativos tienden a estar próximos a radios con residuos negativos. Es decir, los errores del modelo no están distribuidos espacialmente de manera aleatoria.
+
+**¿Qué nos está diciendo esto?**
+
+Que nuestro OLS deja un patrón territorial sin explicar. Incluso después de incorporar las dos variables explicativas, sigue existiendo una estructura espacial en aquello que el modelo no logra explicar. Esto no demuestra por sí solo cuál es la causa de esa estructura.
+
+##### [**Pruebas LM robustas**]{.underline}
+
+```{r}
+pruebas_lm <- spdep::lm.RStests(
+  modelo_ols,
+  pesos_reina,
+  test = c("LMlag", "LMerr", "RLMlag", "RLMerr"),
+  zero.policy = TRUE
+)
+
+pruebas_lm
+```
+
+PRUEBAS LM ¿qué tipo de dependencia?
+
+Cada prueba pregunta si falta un tipo de dependencia en el modelo OLS:
+
+\- LMlag: ¿falta contagio (la densidad de los vecinos influye)? -\> lleva a SAR
+
+\- LMerr: ¿falta un factor compartido no medido en los errores? -\> lleva a SEM
+
+\- RLMlag y RLMerr: versiones robustas. Si ambas son significativas, comparan cuál domina.
+
+\- SARMA: prueba conjunta. Significativa = hay algún tipo de dependencia.
+
+**Lectura del caso Pergamino:**
+
+| Prueba | p-valor  | Interpretación   |
+|--------|----------|------------------|
+| LMerr  | 0.002496 | Significativa    |
+| LMlag  | 0.0135   | Significativa    |
+| RLMerr | 0.04727  | Significativa    |
+| RLMlag | 0.3443   | No significativa |
+
+Sin embargo, entre los robustos, solamente RLMerr conserva significación estadística al 5%. La evidencia diagnóstica orienta hacia un modelo SEM (Spatial Error).
+
+Existen factores territoriales omitidos que afectan a radios próximos y generan errores espacialmente relacionados. Es compatible con la posibilidad de que características territoriales no incorporadas en el OLS estén relacionadas espacialmente. Por ejemplo, condiciones de infraestructura, características del entorno urbano o diferencias históricas en la provisión de servicios.
+
+##### Modelo SLX
+
+SLX (lo que tienen los vecinos). SLX agrega a la regresión el promedio de las X de los vecinos (WX).
+
+Pregunta: ¿la lluvia o la altura de mis vecinos afecta mi densidad, aunque mi propia lluvia o altura no cambien? Se estima con OLS común, así que se interpreta igual que una regresión normal. Los prefijos 'lag.' indican que la variable es el promedio de los vecinos.
+
+```{r}
+modelo_slx <- spatialreg::lmSLX(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols,
+  listw = pesos_reina,
+  zero.policy = TRUE
+)
+
+# Ver resultados
+summary(modelo_slx)
+```
+
+##### Modelo SEM
+
+Qué buscamos: si los errores de los vecinos se parecen (lambda), es decir, si hay factores no medidos que se repiten en la zona (por ejemplo, el tipo de economía). Factores compartidos no observados
+
+Se supone que lo que el modelo no explica (el error) se parece entre vecinos. Ejemplo: economías regionales, tipos de suelo, historia de la zona: factores que no medimos pero que afectan a varios departamentos juntos.
+
+El coeficiente lambda mide esa similitud de los errores.", "- lambda significativo: hay factores compartidos sin medir.", "- lambda no significativo: el error no se repite entre vecinos; SEM no sería necesario." ))
+
+```{r}
+modelo_sem <- spatialreg::errorsarlm(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols,
+  listw = pesos_reina,
+  zero.policy = TRUE
+)
+
+summary(modelo_sem)
+
+```
+
+QUÉ BUSCAR EN EL SEM
+
+\- Mirar lambda y su p-valor (en el resumen del modelo). Si lambda es significativo y mayor que 0, los errores de vecinos se parecen.
+
+\- Comparar el AIC del SEM con el del SAR: el menor es el modelo con mejor ajuste.
+
+Lambda mide la dependencia espacial de los errores.
+
+Su valor positivo (0.24887) indica que existe una relación espacial positiva entre los componentes del error de radios vecinos. Y como su p-valor es 0.008, esa dependencia es estadísticamente significativa.
+
+Hay evidencia de que los errores de radios vecinos presentan una asociación espacial positiva. Es decir, cuando el modelo subestima o sobreestima el NBI de un radio, existe cierta tendencia a que ocurra algo similar en sus radios vecinos. Esto es compatible con la hipótesis de que existen factores territoriales compartidos que no incorporamos como variables explicativas.
+
+```{r}
+comparacion_modelos <- rbind(
+  OLS = c(
+    AIC = AIC(modelo_ols),
+    LogLik = as.numeric(logLik(modelo_ols))
+  ),
+  SEM = c(
+    AIC = AIC(modelo_sem),
+    LogLik = as.numeric(logLik(modelo_sem))
+  )
+)
+
+comparacion_modelos
+```
+
+El AIC disminuye de -624.81 a -630.26, lo cual indica una mejora relativa del ajuste, teniendo en cuenta la cantidad de parámetros estimados. Esto favorece al SEM frente al OLS.
+
+La estimación del modelo SEM evidencia una dependencia espacial positiva y significativa en los términos de error. Esto sugiere que existen factores territoriales no incorporados en el modelo que podrían estar espacialmente relacionados y contribuir a explicar la distribución del NBI en Pergamino.
+
+```{r}
+moran.test(
+  residuals(modelo_sem),
+  pesos_reina,
+  zero.policy = TRUE
+)
+```
+
+##### Modelo SDM
+
+Contagio y características de vecinos. El SDM combina dos ideas: el contagio de la densidad (rho, como en SAR) y la lluvia y altura de los vecinos (como en SLX).
+
+Durbin = TRUE agrega esas X de los vecinos. Sirve cuando no sabemos si domina el contagio o las características del entorno. Es más completo, pero también tiene más parámetros: con 26 departamentos las estimaciones son menos precisas.
+
+```{r}
+modelo_sdm <- spatialreg::lagsarlm(
+  prop_nbi ~ poblacion_total + prop_sin_secundario,
+  data = base_ols,
+  listw = pesos_reina,
+  Durbin = TRUE,
+  zero.policy = TRUE
+)
+
+summary(modelo_sdm)
+
+```
+
+QUÉ BUSCAR EN EL SDM: Contagio de la densidad: Debería seguir siendo positivo y significativo.
+
+\- Coeficientes de los vecinos (lag.precip_mm, lag.elev_m): si son significativos, el entorno importa más allá del contagio.
+
+\- Si las X de los vecinos no son significativas en el SDM, el SAR es suficiente.
+
+\- Comparar AIC: si el SDM no mejora al SAR de forma clara, conviene quedarse con el SAR (modelo más simple, misma conclusión).
+
+El SDM detecta dependencia espacial positiva del NBI, pero no encuentra evidencia estadística clara de que las características socioeconómicas de los radios vecinos aporten información adicional. En términos territoriales: el NBI de un radio presenta una relación espacial con el NBI de los radios vecinos, más allá de las variables explicativas incluidas en el modelo.
+
+SDM tiene mayor log-likelihood, pero el SEM tiene un AIC ligeramente menor. La diferencia es de apenas 0.49 puntos: **no hay una ventaja contundente de uno sobre el otro**, pero el SEM está respaldada por las pruebas LM robustas.
+
+##### Tabla comparativa de Coeficientes
+
+Juntamos en una tabla los coeficientes de los cinco modelos.
+
+Columnas:
+
+\- estimacion: el valor del coeficiente.
+
+\- error_std: su incertidumbre (cuanto más chico, más preciso).
+
+\- p_valor: si es menor que 0.05, el efecto es significativo.
+
+Para comparar: buscá la misma variable en cada modelo y mirá si su signo y significancia se mantienen. Cambios grandes entre modelos indican dependencia espacial.
+
+```{r}
+tabla_coef_modelo <- function(m, nombre) {
+  s <- summary(m)
+  
+  cf <- if (!is.null(s$Coef)) {
+    s$Coef
+  } else {
+    s$coefficients
+  }
+  
+  tibble::tibble(
+    modelo = nombre,
+    termino = rownames(cf),
+    estimacion = signif(cf[, 1], 5),
+    error_std = signif(cf[, 2], 5),
+    p_valor = signif(cf[, 4], 4)
+  )
+}
+tabla_coef <- dplyr::bind_rows(
+  tabla_coef_modelo(modelo_ols, "OLS"),
+  tabla_coef_modelo(modelo_slx, "SLX"),
+  tabla_coef_modelo(modelo_sem, "SEM"),
+  tabla_coef_modelo(modelo_sdm, "SDM")
+)
+
+tabla_coef
+```
+
+**4. ¿Qué modelo elegiríamos?**
+
+Recuperemos la comparación:
+
+| Modelo | AIC         | Log-verosimilitud |
+|--------|-------------|-------------------|
+| OLS    | -624.81     | —                 |
+| SEM    | **-630.26** | 320.13            |
+| SDM    | -629.77     | **321.88**        |
+
+El SEM tiene el AIC más bajo, pero la diferencia con el SDM es de apenas 0.49. No es una diferencia que permita establecer una superioridad clara.El SDM, por su parte, permite examinar efectos directos e indirectos y aporta una lectura más amplia de las relaciones espaciales.
+
+```{r}
+impactos_sdm <- spatialreg::impacts(
+  modelo_sdm,
+  listw = pesos_reina,
+  R = 1000
+)
+
+resumen_sdm <- summary(
+  impactos_sdm,
+  zstats = TRUE,
+  short = TRUE
+)
+
+cat("\n--- Efectos SDM (directo, indirecto, total) ---\n")
+print(resumen_sdm)
+```
+
+No encontramos evidencia suficiente de que una mayor población en un radio se asocie con un mayor NBI en ese mismo radio**,** ni tampoco de que la población de un radio se asocie con el NBI de los demás radios.
+
+##### Modelo Residuos Moran
+
+```{r}
+lista_modelos <- list(
+  OLS = modelo_ols,
+  SLX = modelo_slx,
+  SEM = modelo_sem,
+  SDM = modelo_sdm
+)
+
+tabla_moran_resid <- dplyr::bind_rows(
+  lapply(names(lista_modelos), function(nm) {
+    
+    mt <- spdep::moran.test(
+      residuals(lista_modelos[[nm]]),
+      pesos_reina,
+      zero.policy = TRUE
+    )
+    
+    tibble::tibble(
+      modelo = nm,
+      I_residuos = round(
+        as.numeric(mt$estimate["Moran I statistic"]), 4
+      ),
+      p_valor = signif(mt$p.value, 4)
+    )
+  })
+)
+
+print(tabla_moran_resid)
+```
+
+Los modelos OLS y SLX presentan valores positivos y estadísticamente significativos del Moran (I = 0,138 y p = 0,000466; I = 0,136 y p = 0,000518), lo que es indicativo de que hay una estructura espacial en sus residuos.  Por otro lado, los modelos SEM y SDM presentan valores próximos a cero y no significativos (SEM: I = -0,0082; p = 0,532; SDM: I = -0,0062; p = 0,514). Estos resultados sugieren que la incorporación de componentes espaciales en los modelos SEM y SDM permite representar mejor la dependencia territorial.
+
+```{r Tabla comparativa modelos}
+tabla_comparativa <- dplyr::bind_rows(
+  tibble::tibble(
+    modelo = "OLS",
+    n = nobs(modelo_ols),
+    logLik = as.numeric(logLik(modelo_ols)),
+    AIC = AIC(modelo_ols)
+  ),
+  tibble::tibble(
+    modelo = "SLX",
+    n = nobs(modelo_slx),
+    logLik = as.numeric(logLik(modelo_slx)),
+    AIC = AIC(modelo_slx)
+  ),
+  tibble::tibble(
+    modelo = "SEM",
+    n = nobs(modelo_sem),
+    logLik = as.numeric(logLik(modelo_sem)),
+    AIC = AIC(modelo_sem)
+  ),
+  tibble::tibble(
+    modelo = "SDM",
+    n = nobs(modelo_sdm),
+    logLik = as.numeric(logLik(modelo_sdm)),
+    AIC = AIC(modelo_sdm)
+  )
+)
+
+tabla_comparativa <- tabla_comparativa |>
+  dplyr::left_join(tabla_moran_resid, by = "modelo") |>
+  dplyr::mutate(
+    dplyr::across(c(logLik, AIC, I_residuos), ~ round(.x, 4))
+  )
+
+print(tabla_comparativa)
+```
+
+Las pruebas LM robustas habían orientado hacia la especificación de error espacial, sumado a que el parámetro lambda del SEM resultó positivo y significativo y, finalmente su AIC es ligeramente menor que el del SDM, con una especificación más parsimoniosa.
+
+##### Agregado: Variable de Re
+
+```{r Calcular centralidad de cercanía sobre la red dirigida}
+  centralidad_cercania <- igraph::closeness(
+    perganet_clean,
+    mode = "out",
+    weights = E(perganet_clean)$longitud_arista,
+    normalized = TRUE
+  )
+```
+
+```{r Extraer los nodos de la red como objeto espacial}
+nodos_centralidad <- perganet_clean |>
+  activate(nodes) |>
+  st_as_sf()
+```
+
+```{r Incorporar la centralidad a los nodos}
+
+nodos_centralidad$closeness <- centralidad_cercania
+
+```
+
+```{r Join espacial entre nodos y radios}
+nodos_radio <- st_join(
+  nodos_centralidad,
+  perga_radioind,
+  join = st_within
+)
+```
+
+```{r Agrupar y calcular promedio}
+centralidad_radio <- nodos_radio |>
+  filter(!is.na(codigo_radio)) |>
+  group_by(codigo_radio) |>
+  summarise(
+    centralidad_promedio = mean(closeness, na.rm = TRUE),
+    cantidad_nodos = n(),
+    .groups = "drop"
+  )
+```
+
+```{r Incorporar la variable al df principal   }
+perga_radioind <- perga_radioind |>
+  left_join(
+    centralidad_radio |>
+      st_drop_geometry() |>
+      select(codigo_radio, centralidad_promedio),
+    by = "codigo_radio"
+  )
+```
+
+```{r Preparar base de datos para los modelos con variable de red}
+ 
+
+base_modelo <- perga_radioind |>
+  sf::st_drop_geometry() |>
+  dplyr::select(
+    codigo_radio,
+    prop_nbi,
+    poblacion_total,
+    prop_sin_secundario,
+    centralidad_promedio
+  ) |>
+  tidyr::drop_na()
+```
+
+```{r Redefiniendo pesos y matrices}
+perga_radio_red <- perga_radioind |>
+  dplyr::filter(!is.na(centralidad_promedio)) |>
+  tidyr::drop_na(
+    prop_nbi,
+    poblacion_total,
+    prop_sin_secundario
+  )
+
+vecinos_red <- spdep::poly2nb(
+  perga_radio_red,
+  queen = TRUE
+)
+
+pesos_red <- spdep::nb2listw(
+  vecinos_red,
+  style = "W",
+  zero.policy = TRUE
+)
+
+
+```
+
+```{r Modelo OLS}
+modelo_ols_red <- lm(
+  prop_nbi ~ poblacion_total +
+    prop_sin_secundario +
+    centralidad_promedio,
+  data = base_modelo
+)
+
+summary(modelo_ols_red)
+```
+
+El signo negativo indica que el modelo estima una asociación inversa: a mayor centralidad, menor NBI. No obstante, el p-valor es superior a 0.05. Por lo tanto, no podemos afirmar que exista una asociación estadísticamente significativa entre centralidad y NBI. La variable educativa muestra una asociación robusta con el NBI, pero la centralidad vial no consigue explicar diferencias adicionales entre radios una vez que controlamos por educación y población.
+
+```{r Modelo SLX}
+modelo_slx_red <- spatialreg::lmSLX(
+  prop_nbi ~ poblacion_total +
+    prop_sin_secundario +
+    centralidad_promedio,
+  data = base_modelo,
+  listw = pesos_red,
+  zero.policy = TRUE
+)
+
+summary(modelo_slx_red)
+```
+
+La centralidad de los radios vecinos sí muestra una asociación negativa, estadísticamente significativa con el NBI del radio analizado. También aparece una asociación significativa con la educación de los vecinos. La centralidad del propio radio no presenta una asociación significativa, pero sí la centralidad de su entorno inmediato. Una hipótesis que se podría explorar es que la relación entre accesibilidad vial y vulnerabilidad socioeconómica no se manifieste exclusivamente dentro de los límites de cada radio, sino también a través de las condiciones de la red en su entorno.
+
+```{r Modelo SEM}
+modelo_sem_red <- spatialreg::errorsarlm(
+  prop_nbi ~ poblacion_total +
+    prop_sin_secundario +
+    centralidad_promedio,
+  data = base_modelo,
+  listw = pesos_red,
+  zero.policy = TRUE
+)
+
+summary(modelo_sem_red)
+```
+
+El SEM encuentra una dependencia espacial positiva y significativa en los errores, mientras que la centralidad propia sigue sin mostrar una asociación estadísticamente significativa con el NBI.
+
+```{r Modelo SDM}
+
+base_modelo <- base_modelo |>
+  dplyr::mutate(
+    centralidad_esc = centralidad_promedio * 10000
+  )
+
+modelo_sdm_red <- spatialreg::lagsarlm(
+  prop_nbi ~ poblacion_total +
+    prop_sin_secundario +
+    centralidad_esc,
+  data = base_modelo,
+  listw = pesos_red,
+  Durbin = TRUE,
+  zero.policy = TRUE
+)
+
+summary(modelo_sdm_red)
+```
+
+Hay un patrón consistente: la centralidad del propio radio no alcanza significación estadística, mientras que la centralidad de los radios vecinos sí presenta una asociación negativa significativa tanto en SLX como en SDM.
+
+```{r Impactos}
+impactos_sdm_red <- spatialreg::impacts(
+  modelo_sdm_red,
+  listw = pesos_red,
+  R = 1000
+)
+
+resumen_sdm_red <- summary(
+  impactos_sdm_red,
+  zstats = TRUE,
+  short = TRUE
+)
+
+print(resumen_sdm_red)
+```
+
+Encontramos un efecto directo positivo, pero no significativo lo que nos deja sin evidencia suficiente de que la centralidad propia del radio esté asociada con su NBI, una vez considerados los demás componentes del modelo. Por otro lado, el efecto indirecto es negativo y significativo. Una mayor centralidad en los radios vecinos se asocia con un menor NBI en el radio analizado. Al considerar conjuntamente los efectos directos e indirectos, la asociación general es negativa.
+
+```{r Preparacion Moran de los residuos}
+#extraccion residuos
+residuos_ols_red <- residuals(modelo_ols_red)
+residuos_slx_red <- residuals(modelo_slx_red)
+residuos_sem_red <- residuals(modelo_sem_red)
+residuos_sdm_red <- residuals(modelo_sdm_red)
+
+
+#Moran global
+
+moran_ols_red <- spdep::moran.test(
+  residuos_ols_red,
+  pesos_red,
+  zero.policy = TRUE
+)
+
+moran_slx_red <- spdep::moran.test(
+  residuos_slx_red,
+  pesos_red,
+  zero.policy = TRUE
+)
+
+moran_sem_red <- spdep::moran.test(
+  residuos_sem_red,
+  pesos_red,
+  zero.policy = TRUE
+)
+
+moran_sdm_red <- spdep::moran.test(
+  residuos_sdm_red,
+  pesos_red,
+  zero.policy = TRUE
+)
+```
+
+```{r Moran residuos OLS}
+moran_ols_red
+```
+
+```{r Moran residuos SLX}
+moran_slx_red
+```
+
+```{r}
+moran_sem_red
+```
+
+```{r Moran residuos SDM}
+moran_sdm_red
+```
+
+Sin evidencia de autocorrelacion espacial de los residuos.
+
+```{r Tabla 1}
+tabla_modelos_red <- data.frame(
+  Modelo = c("OLS", "SLX", "SEM", "SDM"),
+  
+  LogLik = c(
+    as.numeric(logLik(modelo_ols_red)),
+    as.numeric(logLik(modelo_slx_red)),
+    as.numeric(logLik(modelo_sem_red)),
+    as.numeric(logLik(modelo_sdm_red))
+  ),
+  
+  AIC = c(
+    AIC(modelo_ols_red),
+    AIC(modelo_slx_red),
+    AIC(modelo_sem_red),
+    AIC(modelo_sdm_red)
+  ),
+  
+  Moran_I = c(
+    moran_ols_red$estimate[["Moran I statistic"]],
+    moran_slx_red$estimate[["Moran I statistic"]],
+    moran_sem_red$estimate[["Moran I statistic"]],
+    moran_sdm_red$estimate[["Moran I statistic"]]
+  ),
+  
+  Moran_p = c(
+    moran_ols_red$p.value,
+    moran_slx_red$p.value,
+    moran_sem_red$p.value,
+    moran_sdm_red$p.value
+  )
+)
+
+tabla_modelos_red
+```
+
+El análisis ampliado sugiere que la centralidad vial de los radios vecinos tiene una asociación negativa y significativa con el NBI del radio analizado. Esa relación aparece tanto en SLX como en SDM y se confirma en el efecto indirecto del SDM. No obstante, no encontramos una asociación directa estadísticamente significativa entre la centralidad del propio radio y su NBI al 5%.
+
+Esto es un resultado territorial interesante: la relación entre accesibilidad y vulnerabilidad parece tener una dimensión espacial que excede los límites de cada radio censal.
+
+#### **Limitaciones Metodológicas**
+
+El análisis presenta algunas limitaciones metodológicas que deben considerarse al interpretar los resultados.
+
+En primer lugar, la red vial fue construida a partir de información OpenStreetMap (OSM), de cartografía colaborativa. La representación de la infraestructura tiene cierto nivel de detalle pero no se encuentra exenta de omisiones, errores geométricos e información desactualizada sobre sentidos de circulación y velocidades máximas que sobre las que fueron necesarias imputar. Asimismo, dicha imputación introduce supuestos que condicionan los costos de desplazamiento, por lo cual  la centralidad calculada es solo una aproximación de la accesibilidad estructural de la red y no una medición directa de los tiempos reales de viaje o de la movilidad de la población.
+
+En segundo lugar, el análisis socioeconómico utiliza radios censales como unidades de observación; en este sentido, la centralidad promedio de los nodos asignados a cada radio no representa de manera absoluta las condiciones de accesibilidad de todos las y los vecinos de allí. En consecuencia, los resultados deben interpretarse en términos de asociaciones territoriales.
+
+En tercer lugar, los modelos incorporan un conjunto limitado de variables explicativas. La vulnerabilidad socioeconómica también puede estar relacionada con factores no incluidos, como la disponibilidad de servicios públicos, las características del proceso de urbanización, la localización de oportunidades laborales y educativas o las condiciones ambientales. La persistencia de dependencia espacial en algunos modelos de referencia sugiere, además, la posible existencia de factores territoriales no observados cuya distribución presenta una estructura espacial. Por este motivo, los coeficientes estimados no deben interpretarse como relaciones causales.
+
+Finalmente, los resultados dependen de las decisiones adoptadas respecto de la escala territorial y la definición de la estructura de vecindad. En particular, se utilizó una matriz de contigüidad Queen, que considera vecinos a los radios que comparten vértices. Al sumar centralidad vial a escala de radio censal se puede estar influyendo en las asociaciones observadas. Estas cuestiones se relacionan con el problema del MAUP por el cual los patrones y relaciones estadísticas pueden variar según la escala y la delimitación de las unidades territoriales utilizadas.
